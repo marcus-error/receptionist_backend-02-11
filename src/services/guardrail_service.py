@@ -157,6 +157,17 @@ class GuardrailService:
                 logger.warning(f"[GUARDRAIL INBOUND DIRECTION SANITIZED] Corrected outbound phrase to inbound in: '{response_text}'")
                 response_text = inbound_bad_phrases.sub(f"You've reached {clean_org}. How may I help you?", response_text)
 
+        # Step 7: Strip unwanted trailing name/contact prompts in informational turns
+        unwanted_name_prompts = re.compile(
+            r'(?:[,\.\s]*\b(?:by the way|before we continue|also|and)?\s*'
+            r'(?:may i|can i|could i|what is|please tell me|share)\s+(?:know\s+|have\s+)?your name\??\s*)$',
+            re.IGNORECASE
+        )
+        if unwanted_name_prompts.search(response_text):
+            logger.info(f"[GUARDRAIL_NAME_PROMPT_SCRUBBED] Stripping unsolicited name collection: '{response_text}'")
+            response_text = unwanted_name_prompts.sub('.', response_text).strip()
+            response_text = re.sub(r'\.\s*\.+$', '.', response_text)
+
         if leak_detected and not response_text:
             return "I am glad to assist you with any questions regarding our organization or appointments."
 

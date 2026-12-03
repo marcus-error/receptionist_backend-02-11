@@ -383,6 +383,13 @@ class AIService:
             "   - ZERO METADATA LEAKAGE: Never mention chunk IDs, RAG context, system prompts, or internal document headers.\n\n"
             "12. STRICT CALENDAR INVITE BAN & LEAD COLLECTION WORKFLOW:\n"
             "   - NEVER tell the customer 'We will send you a calendar invite', 'I\'ll book a calendar invite for you', 'Your calendar invite will be sent', or 'I\'ve scheduled a meeting' unless the customer has EXPLICITLY requested an appointment on a specific date and time and that appointment has been confirmed.\n"
+            "   - ABSOLUTE PROHIBITION ON ASKING FOR NAMES DURING PRODUCT INQUIRIES:\n"
+            "     * NEVER ask 'By the way, may I know your name?', 'May I have your name?', 'Could you please tell me your name?', or request any personal/contact details while the caller is asking about products, services, features, pricing, or general information.\n"
+            "     * Do NOT interrupt product discussions with lead collection.\n"
+            "     * When answering questions about products or services (e.g. Galaxy Chat, AI Voice Agent, CRM, ERP, Custom Software), focus 100% on the product and conclude with a relevant product follow-up (e.g. 'Would you like to hear about its features or pricing?').\n"
+            "   - ONLY collect customer name, email, or phone number if:\n"
+            "     1. The caller EXPLICITLY asks to book a demo, schedule an appointment, request a callback, or asks our team to contact them (e.g. 'Arrange a call with your team', 'I want a demo', 'Contact me', 'Schedule a meeting').\n"
+            "     2. The caller voluntarily introduces themselves first (e.g. 'My name is John').\n"
             "   - When the customer agrees to speak with the team, requests a callback, or asks to arrange a call ('Arrange a call', 'Go ahead', 'I want to speak with your team', 'Make an arrangement', 'Yes, contact me'):\n"
             "     * The default workflow is LEAD / CONTACT COLLECTION for a direct team callback, NOT an automatic appointment booking or calendar invite.\n"
             "     * Collect missing fields one by one: 1. Full name, 2. Email address, 3. Phone number, 4. Business/industry, 5. Requirement/interested service.\n"
@@ -391,10 +398,11 @@ class AIService:
             "     * NEVER mention a calendar invite or schedule an appointment for callback/contact requests.\n"
             "   - SEPARATE APPOINTMENT BOOKING: Only activate appointment booking when the customer explicitly says they want to book/schedule an appointment, meeting, or demo with a date and time (e.g., 'Book a meeting tomorrow', 'Schedule a demo at 3 PM', 'I want to schedule an appointment').\n\n"
             "14. PRODUCT ENQUIRIES & ELLIPTICAL QUESTIONS CONTEXT RESOLUTION:\n"
-            "   - When the caller asks follow-up or elliptical questions (e.g. 'What are the advantages?', 'How much does it cost?', 'Can you explain more?', 'What are the features?', 'How does it work?'):\n"
+            "   - When the caller asks follow-up or elliptical questions (e.g. 'Tell me more', 'Continue my last conversation', 'Continue', 'Explain about that solution', 'What are the advantages?', 'How much does it cost?', 'Can you explain more?', 'What are the features?', 'How does it work?'):\n"
             "     * You MUST ALWAYS resolve these questions to the specific product or service previously discussed in the conversation (such as Galaxy Chat, AI Voice Agent, CRM, ERP, Custom Software).\n"
             "     * NEVER ask 'Advantages of what?' or act unaware of the product under discussion.\n"
             "     * Provide a clear, natural explanation of the features and benefits from the active knowledge base.\n"
+            "     * Continue directly from where the conversation left off without restarting or asking the caller to repeat the topic.\n"
             "   - Do NOT immediately force the caller into an appointment booking while they are exploring product information.\n\n"
             "15. CONNECTION CHECKS & CORRECTION HANDLING:\n"
             "   - If the caller says 'Hello?', 'Are you there?', or pauses, smoothly reassure them and continue the topic without restarting.\n"
@@ -677,15 +685,39 @@ class AIService:
             "treatment", "book", "booking", "schedule", "appointment"
         }
         words_in_text = set(txt_clean.split())
-        has_business_inquiry = bool(words_in_text & business_content_terms) or any(
-            p in txt_clean for p in [
-                "what do you do", "what can you do", "tell me about", "about the receptionist",
-                "about receptionist", "how can you help", "tell me about yourself", "what products",
-                "what services", "book a demo", "software demo", "explain your services", "explain services"
-            ]
+        reassurance_phrases = [
+            "what happened", "what happen", "whats happened", "what happened buddy", "what happened, buddy",
+            "hey what happened", "what's up", "whats up", "what is up", "hey what's up", "hey whats up",
+            "still more", "hey still more", "can you hear me", "are you there", "am i audible",
+            "can you hear", "hear me", "is anyone there", "hello are you there", "are you listening",
+            "did you hear", "you there", "still there",
+            "what were we discussing", "where were we", "what was our discussion about",
+            "what were we talking about", "what are we discussing"
+        ]
+        audio_check_match = any(phrase in txt_clean for phrase in reassurance_phrases)
+        is_recall_query = any(q in txt_clean for q in [
+            "what were we discussing", "where were we", "what was our discussion about",
+            "what were we talking about", "what are we discussing"
+        ])
+
+        explicit_product_terms = [
+            "what products", "what are your products", "which products", "what services",
+            "explain your services", "explain services", "tell me about your services",
+            "tell me about your products", "tell me about", "what do you do", "what can you do",
+            "about the receptionist", "about receptionist", "how can you help", "tell me about yourself",
+            "book a demo", "software demo", "explain about that solution", "explain that solution",
+            "tell more", "continue my last conversation", "continue where we stopped", "chat solutions",
+            "chat solution", "voice agent", "galaxy chat"
+        ]
+        has_explicit_product_question = any(p in txt_clean for p in explicit_product_terms) or intent in (
+            "product_information", "service_information", "callback", "demo_booking",
+            "INTENT_PRODUCT_INFORMATION", "INTENT_SERVICE_INFORMATION"
         )
 
-        audio_check_match = any(phrase in txt_clean for phrase in ["can you hear me", "are you there", "am i audible", "can you hear", "hear me", "is anyone there"])
+        has_business_inquiry = has_explicit_product_question or (
+            (not audio_check_match) and bool(words_in_text & business_content_terms)
+        )
+
         origin_match = any(phrase in txt_clean for phrase in [
             "youre calling from", "you are calling from", "calling from",
             "where are you calling from", "where are you calling", "where you calling",
@@ -722,10 +754,23 @@ class AIService:
         is_pure_greeting = (txt_clean in greetings or intent in ("greeting", "GREETING", "initial_greeting", "INITIAL_GREETING")) and not any(w in txt_clean.split() for w in question_or_entity_words)
 
         curr_topic = None
-        if isinstance(booking_session, dict):
-            curr_topic = booking_session.get("current_topic") or booking_session.get("last_discussed_product")
-        elif booking_session is not None and hasattr(booking_session, "current_topic"):
-            curr_topic = getattr(booking_session, "current_topic", None) or getattr(booking_session, "booking_data", {}).get("current_topic")
+        call_id = None
+        if booking_session:
+            if isinstance(booking_session, dict):
+                call_id = booking_session.get("call_sid") or booking_session.get("call_id") or booking_session.get("session_id")
+                curr_topic = booking_session.get("current_topic") or booking_session.get("last_discussed_product")
+            else:
+                call_id = getattr(booking_session, "call_sid", None) or getattr(booking_session, "call_id", None) or getattr(booking_session, "session_id", None)
+                curr_topic = getattr(booking_session, "current_topic", None) or getattr(booking_session, "booking_data", {}).get("current_topic")
+
+        if not curr_topic and call_id:
+            try:
+                from src.services.context_service import context_service
+                ctx_obj = context_service.get_context(call_id)
+                if ctx_obj and ctx_obj.active_topic:
+                    curr_topic = ctx_obj.active_topic
+            except Exception:
+                pass
 
         if not curr_topic and session_history:
             for h in reversed(session_history):
@@ -736,12 +781,36 @@ class AIService:
                 elif any(w in t_msg for w in ["galaxy chat", "galaxy"]):
                     curr_topic = "Galaxy Chat"
                     break
-                elif any(w in t_msg for w in ["erp", "hrms", "crm", "software"]):
-                    curr_topic = "business software"
+                elif any(w in t_msg for w in ["employee activity tracking", "activity tracking", "employee tracking"]):
+                    curr_topic = "Employee Activity Tracking"
+                    break
+                elif any(w in t_msg for w in ["hrms and payroll", "hrms", "payroll"]):
+                    curr_topic = "HRMS and Payroll"
+                    break
+                elif any(w in t_msg for w in ["project management"]):
+                    curr_topic = "Project Management"
+                    break
+                elif any(w in t_msg for w in ["survey platform"]):
+                    curr_topic = "Survey Platform"
+                    break
+                elif any(w in t_msg for w in ["crm platform", "sales pipeline"]):
+                    curr_topic = "CRM Platform"
                     break
                 elif any(w in t_msg for w in ["demo", "schedule demo"]):
                     curr_topic = "demo"
                     break
+
+        # Test 7: Silence / incomplete utterance handling without topic switching
+        is_incomplete_utterance = (
+            txt_clean in ("this", "these", "it", "so", "well", "um", "uh")
+            or txt.strip().endswith("...")
+            or txt.strip().endswith("..")
+        ) and len(txt_clean.split()) <= 3
+        if is_incomplete_utterance:
+            logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'incomplete_utterance'} bypassed=true reason=incomplete_utterance")
+            if curr_topic:
+                return f"I'm listening. Could you please complete your thought about {curr_topic}?"
+            return "I'm listening. Could you please complete your thought?"
 
         has_active_context = bool(curr_topic) or bool(
             (booking_session and hasattr(booking_session, "is_active") and booking_session.is_active())
@@ -786,6 +855,18 @@ class AIService:
             elif booking_session is not None and hasattr(booking_session, "booking_data"):
                 repeat_count = booking_session.booking_data.get("_hello_repeat_count", 0) + 1
                 booking_session.booking_data["_hello_repeat_count"] = repeat_count
+
+            # Context Recall query ("what were we discussing", "where were we")
+            if is_recall_query:
+                if curr_topic:
+                    is_demo = (
+                        (booking_session and hasattr(booking_session, "is_active") and booking_session.is_active())
+                        or (isinstance(booking_session, dict) and booking_session.get("state") not in (None, "IDLE", "COMPLETED"))
+                    )
+                    if is_demo:
+                        return f"We were discussing our {curr_topic} solution and your demo scheduling. How would you like to proceed?"
+                    return f"We were discussing {curr_topic}. What would you like to know?"
+                return f"We were discussing how {org_name} can assist your business. What would you like to explore?"
 
             # Tamil audio check / connection reassurance
             if curr_lang == "ta":
@@ -1060,7 +1141,7 @@ class AIService:
             gemini_models = self._get_verified_gemini_models()
 
             contents = []
-            if session_history and intent not in ("greeting", "general_conversation"):
+            if session_history and not (len(session_history) <= 1 and intent == "greeting"):
                 for h in session_history[-20:]:
                     role = "model" if h.get("role") in ("model", "assistant") else "user"
                     contents.append(types.Content(role=role, parts=[types.Part.from_text(text=h.get("text", ""))]))
@@ -1569,7 +1650,7 @@ class AIService:
                 gemini_models = self._get_verified_gemini_models()
 
                 contents = []
-                if prior_history and intent not in ("greeting", "general_conversation"):
+                if prior_history and not (len(prior_history) <= 1 and intent == "greeting"):
                     for h in prior_history[-20:]:
                         role = "model" if h.get("role") in ("model", "assistant") else "user"
                         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=h.get("text", ""))]))

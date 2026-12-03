@@ -13,12 +13,15 @@ try:
     if hasattr(pyVoIP, "TRANSMIT_DELAY_REDUCTION"):
         pyVoIP.TRANSMIT_DELAY_REDUCTION = 0.25
 
-    # Boost Windows multimedia timer resolution to 1ms for sub-millisecond RTP pacing
-    import ctypes
-    try:
-        ctypes.windll.winmm.timeBeginPeriod(1)
-    except Exception:
-        pass
+    # Boost Windows multimedia timer resolution to 1ms for sub-millisecond RTP pacing (Windows only)
+    import sys
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            if hasattr(ctypes, "windll"):
+                ctypes.windll.winmm.timeBeginPeriod(1)
+        except Exception:
+            pass
 
     # Enforce strictly G.711 PCMU (Payload Type 0) and DTMF telephone-event (101) to prevent PCMA/PCMU mismatch
     if hasattr(pyVoIP, "RTPCompatibleCodecs"):
@@ -402,17 +405,27 @@ try:
             self_rtp.pmout = RTPTransmitQueue()
         pyVoIP.RTP.RTPClient.__init__ = _patched_rtp_init
 
-        # 2. Patch encode_pcmu and encode_pcma to pass through pre-encoded 160-byte G.711 PCMU packets directly
+        # 2. Patch encode_pcmu to pass through pre-encoded 160-byte G.711 PCMU packets directly,
+        # and patch encode_pcma to safely convert u-law -> A-law if PT=8 is ever negotiated.
         def _patched_encode_pcmu(self, packet: bytes) -> bytes:
             if not packet or packet == b"\xff" * len(packet):
                 return b"\xff" * 160
             if len(packet) < 160:
                 return packet + (b"\xff" * (160 - len(packet)))
             return packet[:160]
+
+        def _patched_encode_pcma(self, packet: bytes) -> bytes:
+            import audioop
+            pkt = _patched_encode_pcmu(self, packet)
+            if pkt == b"\xff" * 160:
+                return b"\xd5" * 160  # G.711 A-law silence
+            pcm16 = audioop.ulaw2lin(pkt, 2)
+            return audioop.lin2alaw(pcm16, 2)
+
         pyVoIP.RTP.RTPClient.encode_pcmu = _patched_encode_pcmu
         pyVoIP.RTP.RTPClient.encodePCMU = _patched_encode_pcmu
-        pyVoIP.RTP.RTPClient.encode_pcma = _patched_encode_pcmu
-        pyVoIP.RTP.RTPClient.encodePCMA = _patched_encode_pcmu
+        pyVoIP.RTP.RTPClient.encode_pcma = _patched_encode_pcma
+        pyVoIP.RTP.RTPClient.encodePCMA = _patched_encode_pcma
 
         # 3. Patch RTP trans thread: single authoritative sender with 20ms drift-free pacing and monotonic timestamps
         def _patched_trans(self):

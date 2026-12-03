@@ -28,3 +28,7 @@ google-auth-httplib2>=0.2.0
 google-auth-oauthlib>=1.2.0
 pyVoIP>=1.6.8
 audioop-lts>=0.2.1; python_version >= "3.13"  # Python 3.13+ backport of removed audioop stdlib module (required by pyVoIP)
+numpy>=1.26.0
+av>=12.0.0
+miniaudio>=1.60
+python-dateutil>=2.8.2

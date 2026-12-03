@@ -1648,11 +1648,13 @@ class RagService:
         for m_prod in re.finditer(r'^(?:AI Voice Agents|Galaxy Chat|AI Knowledge Management Platform|Business Automation and AI Agents|Business Applications|Websites and Web Applications|Custom Software and Integrations)\b', master_ctx, re.MULTILINE | re.IGNORECASE):
             add_item(m_prod.group(0))
 
-        # 5. Product names from script chunk indexes or greeting ("I can help with X, Y, and Z")
-        m_help = re.search(r'(?:I can help with|help with|we provide|we offer)\s+([^.\n]+?)(?:\.|\?|\!|\s+May I|\n|$)', master_ctx, re.IGNORECASE)
-        if m_help:
+        # 5. Product names from script chunk indexes, offerings, or greeting ("I can help with X, Y, and Z", "Aminoid offers X, Y, and Z")
+        m_offers_list = list(re.finditer(r'(?:I can help with|help with|we provide|we offer|offers a range of [^.\n]*? including|offers|including)\s+([^.\n]+?)(?:\.|\?|\!|\s+May I|\n|$)', master_ctx, re.IGNORECASE))
+        for m_help in m_offers_list:
             for part in re.split(r'[,;•\n]|(?:\s+and\s+)', m_help.group(1)):
-                clean_p = part.strip().title()
+                clean_p = re.sub(r'^(?:a|an|the)\s+', '', part.strip(), flags=re.IGNORECASE).strip().title()
+                if '"' in clean_p or any(w in clean_p.lower() for w in ["example", "after hours", "slowly", "answer my phone"]):
+                    continue
                 if 3 <= len(clean_p) <= 40:
                     add_item(clean_p)
 

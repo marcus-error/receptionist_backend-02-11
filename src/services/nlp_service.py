@@ -57,6 +57,8 @@ INTENT_GENERAL_QUESTION = "general_question"
 INTENT_FOLLOW_UP_QUESTION = "follow_up_question"
 INTENT_CALLBACK = "callback"
 INTENT_SALES_REQUEST = "callback"
+INTENT_DEMO_REJECTION = "demo_rejection"
+INTENT_DEMO_REQUEST = "demo_booking"
 INTENT_UNKNOWN = "unknown"
 
 # Semantic Conversation Intelligence Intents (Tamil / Tanglish / Multilingual)
@@ -191,6 +193,29 @@ class NLPService:
         if is_caller_id_confirm:
             return NLPResult(intent=INTENT_CONFIRMATION, confidence=0.98)
 
+        # 1f-pre. Demo / Appointment Booking Rejection ("No. I don't want any demo", "No demo", "Don't book anything")
+        demo_rejection_phrases = [
+            "don't want any demo", "dont want any demo", "don't want a demo", "dont want a demo",
+            "no demo", "no demos", "not interested in a demo", "not interested in scheduling",
+            "not interested in booking", "not looking to book", "not looking for an appointment",
+            "not looking to schedule", "not looking for demo", "not looking for a demo",
+            "i just want information", "just want information", "don't book anything", "dont book anything",
+            "no appointment", "i don't want to book", "dont want to book", "not now",
+            "no need demo", "no demo please", "don't want to schedule", "dont want to schedule",
+            "just exploring", "just looking", "no i don't want a demo",
+            "no i dont want any demo", "no i don't want any demo", "i don't need a demo",
+            "no demo needed", "don't want to book anymore", "dont want to book anymore",
+            "i don't want any appointment", "dont want any appointment", "no appointment needed",
+            "no scheduling", "stop booking", "don't schedule", "dont schedule"
+        ]
+        is_demo_rejection = (
+            any(phrase in txt for phrase in demo_rejection_phrases)
+            or (txt.startswith("no") and any(w in txt for w in ["demo", "demos", "booking", "schedule", "appointment"]) and not any(w in txt for w in ["problem", "worries"]))
+            or bool(re.search(r'\b(?:not\s+looking\s+to\s+book|don\'?t\s+want\s+to\s+book|not\s+interested\s+in\s+booking)\b', txt))
+        )
+        if is_demo_rejection:
+            return NLPResult(intent=INTENT_DEMO_REJECTION, confidence=0.99)
+
         # 1f. Negation / Field Refusal (e.g. "Email வேண்டாம்", "skip", "skip pannunga")
         is_negation_req = (
             any(w in txt for w in [
@@ -283,17 +308,22 @@ class NLPService:
             "clinic", "treatment", "treatments", "book", "booking", "schedule", "appointment"
         }
         words_in_txt = set(re.sub(r'[^\w\s]', ' ', txt).split())
-        has_biz_query = bool(words_in_txt & business_content_terms) or any(
+        is_reassurance_phrase = any(phrase in txt for phrase in [
+            "what happened", "what happen", "whats happened", "what happened buddy", "what happened, buddy",
+            "hey what happened", "what's up", "whats up", "what is up", "hey what's up", "hey whats up",
+            "still more", "hey still more"
+        ])
+        has_biz_query = (not is_reassurance_phrase) and (bool(words_in_txt & business_content_terms) or any(
             p in txt for p in [
                 "what products", "which products", "what services", "which services", "explain your services",
                 "explain services", "tell me about your", "about your services", "about your products",
                 "what do you do", "what can you do", "team call", "arrange a team call"
             ]
-        )
+        ))
 
-        # 2a. Audio / Connection Reassurance (e.g. "can you hear me", "are you there", "am i audible", "hello are you there")
+        # 2a. Audio / Connection Reassurance (e.g. "can you hear me", "are you there", "what happened", "what's up")
         # ONLY triggers if there is NO business inquiry in the utterance
-        is_audio_check = any(phrase in txt for phrase in [
+        is_audio_check = is_reassurance_phrase or any(phrase in txt for phrase in [
             "can you hear me", "are you there", "am i audible", "can you hear", "hear me",
             "is anyone there", "hello are you there", "hello are you listening", "are you listening"
         ])
@@ -302,9 +332,9 @@ class NLPService:
 
         # 2b. General Conversation & Acknowledgements (e.g. "how are you", "I'm home", "I'm here", "yes", "okay", "alright")
         conversational_phrases = [
-            "how are you", "how are you doing", "how do you do", "what's up", "what is up",
+            "how are you", "how are you doing", "how do you do",
             "i am home", "i'm home", "im home", "i am here", "i'm here", "im here", "i am back", "i'm back",
-            "i am ready", "i'm ready", "im ready", "i understand", "i see", "sounds good", "tell me more"
+            "i am ready", "i'm ready", "im ready", "i understand", "i see", "sounds good"
         ]
         if (any(phrase in txt for phrase in conversational_phrases) or txt in {"yes", "yeah", "yep", "sure", "ok", "okay", "alright", "fine", "cool", "great", "good"}) and not has_biz_query:
             return NLPResult(intent=INTENT_GENERAL_CONVERSATION, confidence=0.98)
@@ -380,15 +410,42 @@ class NLPService:
         if is_dept_list:
             return NLPResult(intent=INTENT_DEPARTMENT_LIST, confidence=0.98)
 
-        # 5b. Product Information Request (RAG Only)
+        # 5b. Product Information Request & Context Continuation (RAG Only)
         is_product_info = any(phrase in txt for phrase in [
             "what products", "which products", "list products", "list the products", "product list", "list of products",
             "what are all the product", "what are all the products", "what products do you offer", "what products do you have",
             "what are your products", "our products", "features of", "tell me about hrms", "explain your hr", "product features",
-            "about the product", "product details", "what does your company do", "tell me about your company"
+            "about the product", "product details", "what does your company do", "tell me about your company",
+            # Feature inquiry, AI engine, technical capabilities
+            "features", "our features", "your features", "the features", "product features",
+            "ai engine features", "engine features", "ai features", "voice agent features", "ai voice agent features",
+            "tell me about your features", "tell me about the features", "tell me about features",
+            "what are your features", "what are the features", "explain your features", "explain features",
+            "know about our features", "know about your features", "know about features",
+            "want to know about our features", "want to know about your features", "want to know about features",
+            "ai engine", "your ai engine", "tell me about your ai engine", "tell me more about your ai engine",
+            "what is your ai engine", "what are your ai engine features",
+            "what technology do you use", "what technology", "technology do you use",
+            "how does your ai voice agent work", "how does your ai voice agent", "how does the voice agent work",
+            "how does it work", "how it works", "what capabilities do you have", "what capabilities",
+            "capabilities", "can it understand tamil", "can it handle inbound and outbound calls",
+            "inbound and outbound calls", "inbound and outbound", "inbound calls", "outbound calls",
+            "what can it do", "what are its capabilities",
+            # Elliptical follow-up queries and conversation continuation
+            "tell me more", "tell more", "tell more about", "continue my last conversation", "continue where we stopped",
+            "continue the conversation", "continue conversation", "continue", "explain that solution",
+            "explain about that solution", "explain that", "explain further", "explain more", "what else",
+            "what about that", "what about its features", "you were telling me about",
+            "tell me about that", "about chat solutions", "about chat solution", "chat solutions", "chat solution"
         ]) or (
-            any(w in txt for w in ["product", "products", "software", "platform", "tool", "tools", "hrms"])
-            and any(w in txt for w in ["list", "what", "which", "show", "have", "offer", "provide", "feature", "features", "tell me", "explain", "detail", "details", "info", "about"])
+            any(w in txt for w in [
+                "product", "products", "software", "platform", "tool", "tools", "hrms", "galaxy", "chat",
+                "ai", "agent", "agents", "engine", "voice", "feature", "features", "technology", "capability", "capabilities"
+            ])
+            and any(w in txt for w in [
+                "list", "what", "which", "show", "have", "offer", "provide", "feature", "features", "tell me",
+                "explain", "detail", "details", "info", "about", "more", "know", "work", "understand", "handle", "capabilities", "capability"
+            ])
             and not any(w in txt for w in ["my name is", "i am", "call me"])
         )
         if is_product_info:
@@ -419,7 +476,7 @@ class NLPService:
                 or bool(re.search(r'\bwhat\s+does\s+[a-zA-Z]+\s+do\b', txt))
                 or bool(re.search(r'\btell\s+me\s+about\s+(?:dr\.?|mr\.?|ms\.?|mrs\.?)?\s*[a-zA-Z]+\b', txt))
             )
-            and not any(w in txt for w in ["book", "reserve", "want to book", "book appointment", "take appointment", "slot", "product", "company", "service", "hrms"])
+            and not any(w in txt for w in ["book", "reserve", "want to book", "book appointment", "take appointment", "slot", "product", "company", "service", "hrms", "features", "feature", "engine", "capabilities", "capability", "technology", "voice agent", "ai engine"])
         ) or bool(re.search(r'\b(tell\s+me\s+about|schedule\s+of|working\s+hours\s+of|timing\s+of)\s+(dr|mr|ms|mrs)\.?\s*[a-zA-Z]+\b', txt))
 
         if is_doctor_info_or_schedule:

@@ -132,6 +132,10 @@ class BookingSession:
         self.confirmed_appointment_id: Optional[int] = None
 
         self.state = BookingState.IDLE
+        self.booking_consent = False
+        self.booking_rejected = False
+        self.booking_consent: bool = False
+        self.booking_rejected: bool = False
         self.conversation_started: bool = False
         self.greeting_sent: bool = False
         self.turn_count: int = 0
@@ -144,6 +148,8 @@ class BookingSession:
         self.department_name: Optional[str] = None
         self.service_name: Optional[str] = None
         self.product_name: Optional[str] = None
+        self.current_topic: Optional[str] = None
+        self.previous_topic: Optional[str] = None
         self.industry: Optional[str] = None
         self.requirement: Optional[str] = None
         self.interested_area: Optional[str] = None
@@ -230,10 +236,29 @@ class BookingSession:
         self._is_completed = bool(val)
 
     def is_active(self) -> bool:
+        if getattr(self, "booking_rejected", False):
+            return False
         return self.state != BookingState.IDLE and not self.is_completed and self.state not in (BookingState.BOOKING_CONFIRMED, BookingState.BOOKED, BookingState.COMPLETED, BookingState.FAILED, BookingState.BOOKING_CANCELLED)
+
+    def is_field_required(self, field_name: str) -> bool:
+        """Check if a specific field is required for the active booking/workflow."""
+        if field_name == "location":
+            b_type = (getattr(self, "business_type", "GENERAL") or "GENERAL").upper()
+            w_type = (getattr(self, "booking_type", "") or "").upper()
+            w_mode = (str(getattr(self, "workflow_mode", "")) or "").upper()
+            if b_type in ("HOSPITAL", "CLINIC") or w_type == "HOSPITAL_APPOINTMENT" or w_mode in ("HOSPITAL", "CLINIC"):
+                return True
+            if b_type == "SOFTWARE" or w_type in ("SALES_DEMO", "BUSINESS_CONSULTATION") or w_mode in ("SOFTWARE", "SALES_DEMO"):
+                return False
+            return bool(self.booking_data.get("location_required", False))
+        return True
 
     def reset(self):
         self.state = BookingState.IDLE
+        self.booking_consent = False
+        self.booking_rejected = False
+        self.booking_consent = False
+        self.booking_rejected = False
         self.workflow_mode = SessionWorkflowMode.APPOINTMENT_BOOKING
         self.doctor_id = None
         self.doctor_name = None
@@ -300,6 +325,8 @@ class BookingSession:
         while strictly preserving validated customer identity (patient name, contact number, email, caller details).
         """
         self.state = BookingState.IDLE
+        self.booking_consent = False
+        self.booking_rejected = False
         self.doctor_id = None
         self.doctor_name = None
         self.doctor_locked = False
@@ -1097,7 +1124,7 @@ def is_valid_location_candidate(
     if "?" in cand:
         return False
 
-    # Strictly reject questions, conversational utterances, affirmations, and confirmations
+    # Strictly reject questions, conversational utterances, affirmations, confirmations, and location carrier phrases
     _QUESTION_OR_CONFIRM_PAT = re.compile(
         r'\b(?:am\s+i|are\s+you|can\s+you|could\s+you|is\s+it|is\s+this|audible|hear\s+me|'
         r'everything\s+is\s+correct|is\s+correct|all\s+correct|correct|all\s+good|'
@@ -1105,7 +1132,8 @@ def is_valid_location_candidate(
         r'book\s+my|book\s+it|book\s+a\s+demo|schedule\s+a\s+demo|put\s+a\s+demo|'
         r'yeah|yes|yep|sure|okay|ok|fine|yup|haan|sari|done|'
         r'hrms|hrm|erp|crm|software|application|platform|survey|demo|'
-        r'i\s+said|call\s+me|my\s+name|this\s+is|i\s+want|want\s+to|explore)\b',
+        r'i\s+said|call\s+me|my\s+name|this\s+is|i\s+want|want\s+to|explore|'
+        r'my\s+location|location\s+is|living\s+in|residing\s+in|address\s+is|i\s+live\s+in)\b',
         re.IGNORECASE
     )
     if _QUESTION_OR_CONFIRM_PAT.search(cand_lower):
@@ -1134,6 +1162,36 @@ def is_valid_location_candidate(
         return False
     if any(w in cand_lower.split() for w in ["would", "could", "should", "prefer", "before", "after", "choose", "like", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]):
         return False
+
+    # 7. Single-token validation: prevent unrecognized phonetic hallucinations (e.g. "Shanay") from being accepted as locations
+    _KNOWN_GEOGRAPHY = {
+        # Tamil Nadu / South India
+        "chennai", "madras", "coimbatore", "madurai", "salem", "trichy", "tiruchirappalli",
+        "tirupur", "erode", "vellore", "tirunelveli", "thoothukudi", "dindigul", "thanjavur",
+        "ranipet", "sivakasi", "karur", "hosur", "nagercoil", "kanchipuram", "tiruvannamalai",
+        "kumbakonam", "rajapalayam", "pudukkottai", "neyveli", "ambur", "cuddalore",
+        "adyar", "velachery", "tambaram", "guindy", "tnagar", "mylapore",
+        "omr", "perungudi", "sholinganallur", "porur", "chromepet", "egmore", "kilpauk", "alwarpet",
+        "bangalore", "bengaluru", "mysore", "mysuru", "mangalore", "mangaluru", "hubli", "belgaum",
+        "hyderabad", "secunderabad", "vizag", "visakhapatnam", "vijayawada", "guntur", "warangal",
+        "kochi", "cochin", "thiruvananthapuram", "trivandrum", "kozhikode", "calicut", "thrissur",
+        # Pan-India
+        "mumbai", "bombay", "pune", "nagpur", "nashik", "aurangabad", "thane",
+        "delhi", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad",
+        "kolkata", "calcutta", "howrah", "ahmedabad", "surat", "vadodara", "rajkot",
+        "jaipur", "jodhpur", "udaipur", "chandigarh", "lucknow", "kanpur", "varanasi", "agra",
+        "patna", "bhopal", "indore", "raipur", "ranchi", "bhubaneswar", "guwahati",
+        "goa", "panaji", "dehradun", "shimla", "srinagar", "jammu", "pondicherry", "puducherry",
+        # Global
+        "singapore", "dubai", "london", "toronto", "sydney", "melbourne",
+        "doha", "riyadh", "muscat", "kuwait", "malaysia"
+    }
+    _LOC_SUFFIXES = ("nagar", "pur", "puram", "patti", "bad", "pet", "pete", "palli", "ur", "oor", "street", "road", "giri", "halli", "kodu", "palayam", "kottai", "chery")
+
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if tok not in _KNOWN_GEOGRAPHY and not any(tok.endswith(sfx) and len(tok) > len(sfx) + 2 for sfx in _LOC_SUFFIXES):
+            return False
 
     return True
 
@@ -1187,15 +1245,22 @@ def parse_spoken_location(
         r'\b(?:from)\s+([a-zA-Z\s]{2,25})\b',
     ]
 
+    matched_carrier_pattern = False
     for pat in patterns:
         m = re.search(pat, raw, re.IGNORECASE)
         if m:
+            matched_carrier_pattern = True
             cand = m.group(1).strip()
             cand = re.sub(r'\s+(?:and|&|\bmy\b|\bphone\b|\bemail\b|\bnumber\b|\bfor\b|\bbooking\b|\bappointment\b).*$', '', cand, flags=re.IGNORECASE).strip()
             cand = re.sub(r'^(?:the|a|an)\s+', '', cand, flags=re.IGNORECASE).strip()
             cand = cand.rstrip(".,;!?")
             if is_valid_location_candidate(cand, customer_name=c_name, customer_email=c_email, customer_phone=c_phone):
                 return cand.title()
+
+    if matched_carrier_pattern:
+        # If the utterance explicitly used a location carrier phrase ("my location is ...", "i live in ...")
+        # but the candidate extracted was not a valid location (e.g. "Shanay"), do NOT treat the entire sentence as a standalone location!
+        return None
 
     # 3. Direct standalone location / city answers (e.g. customer replied "Chennai" or "Anna Nagar, Chennai")
     clean_standalone = re.sub(r'^(?:i\s+am\s+in|in|at)\s+', '', raw, flags=re.IGNORECASE).strip().rstrip(".,;!?")
@@ -4150,7 +4215,10 @@ class BookingStateService:
                             session.booking_data.pop("ambiguous_entity_candidate", None)
                             session.booking_data.pop("pending_confirmation_entity", None)
 
-                            if session.state in (BookingState.WAITING_FOR_DOCTOR, BookingState.BOOKING_STARTED, BookingState.IDLE):
+                            if session.state in (BookingState.WAITING_FOR_DOCTOR, BookingState.BOOKING_STARTED):
+                                session.state = BookingState.WAITING_FOR_DATE
+                                session.last_asked_field = "date"
+                            elif session.state == BookingState.IDLE and getattr(session, "booking_consent", False):
                                 session.state = BookingState.WAITING_FOR_DATE
                                 session.last_asked_field = "date"
                     elif val_res.entity_type == "department":
@@ -4615,13 +4683,20 @@ class BookingStateService:
                 raw_exp = re.sub(r'\s+(?:what|how|when|where|why|can|could|do|does|is|are)\b.*$', '', raw_exp, flags=re.IGNORECASE).strip()
                 cand_exp = self.clean_person_name(raw_exp)
                 if cand_exp and self.is_valid_person_name(cand_exp):
+                    is_correction = bool(
+                        session.patient_name
+                        and session.patient_name.strip()
+                        and session.patient_name.strip().lower() != cand_exp.lower()
+                        and any(w in txt_lower for w in ["not", "no", "wrong", "actually", "i said", "correct name", "change my name", "update my name"])
+                    )
                     if session.patient_name != cand_exp:
-                        logger.info(f"[NAME_CORRECTION] Correcting patient_name from '{session.patient_name}' to '{cand_exp}'")
+                        if is_correction:
+                            logger.info(f"[NAME_CORRECTION] Correcting patient_name from '{session.patient_name}' to '{cand_exp}'")
+                            session.booking_data["name_just_corrected"] = True
                         session.patient_name = cand_exp
                         session.caller_name = cand_exp
                         session.booking_data["patient_name"] = cand_exp
                         session.booking_data["caller_name"] = cand_exp
-                        session.booking_data["name_just_corrected"] = True
                     explicit_name_handled = True
                     break
 
@@ -4884,9 +4959,25 @@ class BookingStateService:
             "cancel booking", "cancel the booking", "cancel appointment", "cancel the appointment",
             "stop booking", "dont book", "do not book", "don't book",
             "never mind", "nevermind", "forget it", "leave it",
+            "don't want any demo", "dont want any demo", "don't want a demo", "dont want a demo",
+            "no demo", "no demos", "not interested in a demo", "not interested in scheduling",
+            "i just want information", "just want information", "don't book anything", "dont book anything",
+            "no appointment", "i don't want to book", "dont want to book", "not now",
+            "no need demo", "no demo please", "don't want to schedule", "dont want to schedule",
+            "not looking for demo", "just exploring", "just looking", "no i don't want a demo",
+            "no i dont want any demo", "no i don't want any demo", "i don't need a demo",
+            "no demo needed", "don't want to book anymore", "dont want to book anymore",
+            "not looking to book", "not looking for an appointment", "not interested in booking",
+            "i don't want any appointment", "dont want any appointment", "no appointment needed",
+            "no scheduling", "don't schedule", "dont schedule"
         ]
-        if any(phrase in txt_lower for phrase in _CANCEL_PHRASES):
+        if current_intent in ("demo_rejection", "appointment_cancellation") or any(phrase in txt_lower for phrase in _CANCEL_PHRASES):
             session.reset()
+            session.booking_rejected = True
+            session.booking_consent = False
+            session.state = BookingState.IDLE
+            session.booking_data["booking_rejected"] = True
+            logger.info(f"[INTENT SWITCH] Customer rejected/cancelled demo/appointment. Bypassing booking state to IDLE.")
             return True
 
         # Informational question indicators in user text
@@ -4901,7 +4992,15 @@ class BookingStateService:
             "what about", "how many", "can i know", "may i know", "details", "explain", "how are you", "where is", "where are",
             "working hours", "opening hours", "located",
             "want to know about", "want to know", "know more about", "know about", "what is", "what are",
-            "can you explain", "please explain", "features of", "info on", "information about", "details about"
+            "can you explain", "please explain", "features of", "info on", "information about", "details about",
+            # Features, AI engine, technical inquiries
+            "features", "our features", "your features", "the features", "product features",
+            "ai engine features", "engine features", "ai features", "voice agent features", "ai voice agent features",
+            "ai engine", "your ai engine", "what technology do you use", "what technology",
+            "how does your ai voice agent work", "how does it work", "how it works",
+            "what capabilities do you have", "what capabilities", "capabilities",
+            "can it understand tamil", "can it handle inbound and outbound calls",
+            "inbound and outbound calls", "inbound and outbound", "inbound calls", "outbound calls"
         ]
         is_info_question = any(ind in txt_lower for ind in info_indicators) or (
             bool(re.search(r'^(?:what|who|which|how|where|when|can\s+you|could\s+you|list|show|tell)\b', txt_lower))
@@ -5000,7 +5099,7 @@ class BookingStateService:
             "doctor_list", "doctor_count", "doctor_information",
             "department_list", "hospital_information", "service_information",
             "product_information", "product_service_query", "company_information", "organization_information",
-            "faq", "emergency/urgent request", "transfer request"
+            "faq", "emergency/urgent request", "transfer request", "demo_rejection"
         }
         if current_intent in explicit_informational_intents:
             _cleanup_and_record_inquiry()
@@ -6543,7 +6642,10 @@ class BookingStateService:
             return _ret(resp)
 
         # 1b. If caller just corrected/stated their name while waiting for a different field, acknowledge and continue
-        if session.booking_data.pop("name_just_corrected", False):
+        # Only acknowledge if the name was actually stated/corrected in THIS turn
+        name_was_just_corrected = session.booking_data.pop("name_just_corrected", False)
+        has_name_cue_in_current_turn = any(w in txt_lower for w in ["my name", "name is", "call me", "i said", "not my name", "wrong name", "actually", "naam", "peru", "peyar"]) or bool(re.search(r'\b(?:my\s+name|i\s+am|i\'m|call\s+me)\b', txt_lower))
+        if name_was_just_corrected and has_name_cue_in_current_turn:
             first_name = (session.patient_name or "").split()[0] if session.patient_name else ""
             if not session.contact_number or session.contact_number == "Unknown":
                 session.state = BookingState.COLLECTING_PHONE
@@ -7913,8 +8015,8 @@ class BookingStateService:
                 self._log_conversation_turn(session, text, resp, "waiting_for_email", state_before=state_before)
                 return _ret(resp)
 
-        # STEP 7b: Location Check
-        if not session.location and not session.booking_data.get("location_declined"):
+        # STEP 7b: Location Check (Only when location is genuinely required for the workflow)
+        if session.is_field_required("location") and not session.location and not session.booking_data.get("location_declined"):
             was_waiting_loc = (
                 (state_before and state_before.get("state") in (BookingState.COLLECTING_LOCATION, BookingState.WAITING_FOR_LOCATION))
                 or (state_before and state_before.get("last_asked_field") == "location")

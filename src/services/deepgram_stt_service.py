@@ -80,10 +80,10 @@ class DeepgramStreamingSession:
         self.keywords = keywords or []
         self.model = model or getattr(settings, "DEEPGRAM_MODEL", "nova-3") or "nova-3"
         self.language = normalize_deepgram_language(language or getattr(settings, "DEEPGRAM_LANGUAGE", "en") or "en")
-        raw_endpointing = endpointing_ms or getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 300) or 300
-        self.endpointing_ms = max(250, min(1000, int(raw_endpointing)))
-        raw_u_end = utterance_end_ms or getattr(settings, "DEEPGRAM_UTTERANCE_END_MS", 1000) or 1000
-        self.utterance_end_ms = max(800, min(2000, int(raw_u_end)))
+        raw_endpointing = endpointing_ms or getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 250) or 250
+        self.endpointing_ms = max(200, min(500, int(raw_endpointing)))
+        raw_u_end = utterance_end_ms or getattr(settings, "DEEPGRAM_UTTERANCE_END_MS", 700) or 700
+        self.utterance_end_ms = max(500, min(1200, int(raw_u_end)))
 
         self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._ws = None
@@ -137,6 +137,8 @@ class DeepgramStreamingSession:
         self._accumulated_finals = []
         self._last_partial_text = ""
         self._turn_finalized = False
+        self._last_final_text = ""
+        self._last_final_time = 0.0
         if clear_audio_queue:
             q = getattr(self, "_audio_queue", None)
             if q is not None:
@@ -159,7 +161,7 @@ class DeepgramStreamingSession:
             f"&language={lang_code}"
             f"&interim_results=true"
             f"&endpointing={self.endpointing_ms}"
-            f"&utterance_end_ms={max(1000, self.utterance_end_ms)}"
+            f"&utterance_end_ms={self.utterance_end_ms}"
             f"&smart_format=true"
             f"&punctuate=true"
             f"&numerals=true"
@@ -580,21 +582,20 @@ class DeepgramStreamingSession:
 
         # If previous turn was finalized and NEW speech arrives, check for trailing duplicate frame
         if transcript and self._turn_finalized:
-            clean_curr = re.sub(r'[^\w\s]', '', transcript).lower().strip()
-            clean_last = re.sub(r'[^\w\s]', '', getattr(self, "_last_final_text", "") or "").lower().strip()
+            clean_curr = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', transcript).lower().strip()
+            clean_last = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', getattr(self, "_last_final_text", "") or "").lower().strip()
             time_since_final = now - getattr(self, "_last_final_time", 0.0)
 
-            # If the frame arrives within 1.8s and its normalized text matches, is contained in, or contains the last finalized text,
-            # this is the trailing endpoint/speech_final frame of the same turn - ignore it!
-            if time_since_final < 1.8 and clean_curr and clean_last and (
-                clean_curr == clean_last or clean_curr in clean_last or clean_last in clean_curr
-            ):
-                logger.debug(f"[DEEPGRAM_DUP_FRAME] Trailing frame for finalized turn ignored: '{transcript}'")
+            # Drop frame ONLY if it is an exact identical transcript arriving within 0.5s of finalization (trailing duplicate packet from Deepgram)
+            if time_since_final < 0.5 and clean_curr and clean_last and clean_curr == clean_last:
+                logger.debug(f"[DEEPGRAM_DUP_FRAME] Trailing duplicate frame for finalized turn ignored: '{transcript}'")
                 return
 
-            if transcript == self._last_final_text:
+            if transcript == self._last_final_text and time_since_final < 0.5:
                 # Duplicate frame of the just-finalized turn - ignore!
                 return
+
+            # Genuine new turn starting: unfinalize immediately
             self._turn_finalized = False
             self._accumulated_finals = []
             self._current_turn_transcript = ""
@@ -641,12 +642,34 @@ class DeepgramStreamingSession:
                             await res
                     except Exception as e:
                         logger.warning(f"[DG_PARTIAL_CALLBACK_ERR] {e}")
+
+            # Safety fallback debounce timer (1.8s): fires ONLY if Deepgram VAD / UtteranceEnd hangs completely
+            if interim_full:
+                if self._debounce_task and not self._debounce_task.done():
+                    self._debounce_task.cancel()
+
+                target_utt = self._current_utt_id
+                async def _debounce_interim_finalize(txt: str, conf: float, dur: float, target_id: str):
+                    try:
+                        await asyncio.sleep(1.8)
+                        if not self._turn_finalized and self._running and self._current_utt_id == target_id:
+                            logger.info(f"[DEEPGRAM_ENDPOINT] Long interim fallback finalized: '{txt}' utt_id={target_id}")
+                            self._speech_endpoint_time = time.monotonic()
+                            await self._finalize_utterance(txt, conf, dur)
+                    except asyncio.CancelledError:
+                        pass
+
+                self._debounce_task = asyncio.create_task(_debounce_interim_finalize(interim_full, confidence, duration_s, target_utt))
             return
 
         # ── Middle is_final chunk (confirmed words of ongoing utterance) ──
         if is_final and not speech_final:
-            if transcript and (not self._accumulated_finals or transcript != self._accumulated_finals[-1]):
-                self._accumulated_finals.append(transcript)
+            accum_prior = " ".join(self._accumulated_finals).strip()
+            if transcript:
+                if accum_prior and transcript.lower().startswith(accum_prior.lower()):
+                    self._accumulated_finals = [transcript]
+                elif not self._accumulated_finals or transcript != self._accumulated_finals[-1]:
+                    self._accumulated_finals.append(transcript)
             accumulated_text = " ".join(self._accumulated_finals).strip() or transcript
 
             if accumulated_text:
@@ -676,28 +699,16 @@ class DeepgramStreamingSession:
                         except Exception as e:
                             logger.warning(f"[DG_PARTIAL_CALLBACK_ERR] {e}")
 
-                # Fallback debounce timer (1.2s - 1.5s) in case speech_final is delayed by network/noise
-                # Avoid prematurely finalizing short or syntactically incomplete phrases
+                # Safety fallback debounce timer (1.2s) in case speech_final is delayed by extreme line noise
                 if self._debounce_task and not self._debounce_task.done():
                     self._debounce_task.cancel()
 
                 target_utt = self._current_utt_id
                 async def _debounce_finalize(txt: str, conf: float, dur: float, target_id: str):
                     try:
-                        words = txt.split()
-                        last_w = words[-1].lower().strip(".,!?") if words else ""
-                        incomplete_words = {
-                            "the", "a", "an", "is", "are", "was", "were", "to", "for", "in", "of", "on", "at",
-                            "with", "and", "or", "what", "how", "who", "when", "where", "why", "can", "could",
-                            "would", "should", "i", "you", "we", "my", "your", "do", "does"
-                        }
-                        if len(words) <= 3 or last_w in incomplete_words:
-                            wait_s = 0.9
-                        else:
-                            wait_s = 0.7
-                        await asyncio.sleep(wait_s)
+                        await asyncio.sleep(1.2)
                         if not self._turn_finalized and self._running and self._current_utt_id == target_id:
-                            logger.info(f"[DEEPGRAM_ENDPOINT] Silence fallback finalized: '{txt}' utt_id={target_id}")
+                            logger.info(f"[DEEPGRAM_ENDPOINT] Final chunk debounce finalized: '{txt}' utt_id={target_id}")
                             self._speech_endpoint_time = time.monotonic()
                             await self._finalize_utterance(txt, conf, dur)
                     except asyncio.CancelledError:
@@ -717,9 +728,13 @@ class DeepgramStreamingSession:
                 # Already finalized by debounce timer or previous frame for this utterance!
                 return
 
-            if transcript and (not self._accumulated_finals or transcript != self._accumulated_finals[-1]):
-                self._accumulated_finals.append(transcript)
-            final_text = " ".join(self._accumulated_finals).strip() or transcript
+            accum_prior = " ".join(self._accumulated_finals).strip()
+            if transcript:
+                if accum_prior and transcript.lower().startswith(accum_prior.lower()):
+                    self._accumulated_finals = [transcript]
+                elif not self._accumulated_finals or transcript != self._accumulated_finals[-1]:
+                    self._accumulated_finals.append(transcript)
+            final_text = " ".join(self._accumulated_finals).strip() or transcript or getattr(self, "_last_partial_text", "").strip()
 
             if not final_text:
                 # Pure silence endpoint without any prior speech in this turn
@@ -867,15 +882,18 @@ class DeepgramStreamingSession:
         if self._turn_finalized:
             return
 
-        final_candidates = self._accumulated_finals or ([self._current_turn_transcript.strip()] if getattr(self, "_current_turn_transcript", "").strip() else [])
+        final_candidates = self._accumulated_finals or (
+            [getattr(self, "_last_partial_text", "").strip()] if getattr(self, "_last_partial_text", "").strip()
+            else ([self._current_turn_transcript.strip()] if getattr(self, "_current_turn_transcript", "").strip() else [])
+        )
         text = " ".join(final_candidates).strip()
         self._current_turn_transcript = ""
         self._accumulated_finals = []
         if text:
-            clean_curr = re.sub(r'[^\w\s]', '', text).lower().strip()
-            clean_last = re.sub(r'[^\w\s]', '', getattr(self, "_last_final_text", "") or "").lower().strip()
+            clean_curr = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', text).lower().strip()
+            clean_last = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', getattr(self, "_last_final_text", "") or "").lower().strip()
             time_since_final = time.monotonic() - getattr(self, "_last_final_time", 0.0)
-            if time_since_final < 1.8 and clean_curr and clean_last and (clean_curr == clean_last or clean_curr in clean_last):
+            if time_since_final < 0.5 and clean_curr and clean_last and clean_curr == clean_last:
                 logger.debug(f"[DEEPGRAM_DUP_UTT_END] Trailing utterance_end for finalized turn ignored: '{text}'")
                 return
             dur = round(self._audio_bytes_sent_in_utterance / (self.sample_rate * 2), 2) if self._audio_bytes_sent_in_utterance > 0 else 0.5

@@ -102,16 +102,91 @@ def _frame_rms(data: bytes) -> float:
         return 0.0
 
 
+def _condition_telephony_pcm16(raw_pcm16: bytes, sample_rate: int = 8000) -> bytes:
+    """
+    Conservative telephony-band conditioning for live AI voice clarity over G.711 PCMU:
+    1. Gentle 220 Hz high-pass filter reduces wasted sub-300 Hz chest rumble that PSTN strips.
+    2. Gentle +3.5 dB presence boost centered at 2500 Hz improves consonant articulation.
+    3. RMS-anchored normalization (~4200 RMS / -17.8 dBFS) eliminates sentence-to-sentence volume jumps.
+    4. Soft-knee peak guard (threshold 19500, ceiling 22000) prevents DAC/codec clipping.
+    5. Smooth 5 ms boundary fade-in/fade-out prevents clicks between streamed sentences.
+    """
+    if not raw_pcm16 or len(raw_pcm16) < 4:
+        return raw_pcm16
+
+    import numpy as np
+    arr_i16 = np.frombuffer(raw_pcm16, dtype=np.int16)
+    if len(arr_i16) == 0:
+        return raw_pcm16
+
+    arr_f32 = None
+    try:
+        import av
+        if len(arr_i16) >= 160:
+            graph = av.filter.Graph()
+            src = graph.add_abuffer(sample_rate=sample_rate, format="s16", layout="mono")
+            hp = graph.add("highpass", "f=220")
+            eq = graph.add("equalizer", "f=2500:t=q:w=1.1:g=3.5")
+            sink = graph.add("abuffersink")
+            src.link_to(hp)
+            hp.link_to(eq)
+            eq.link_to(sink)
+            graph.configure()
+
+            frame = av.AudioFrame.from_ndarray(arr_i16.reshape(1, -1), format="s16", layout="mono")
+            frame.sample_rate = sample_rate
+            graph.push(frame)
+            graph.push(None)
+            filtered_chunks = []
+            while True:
+                try:
+                    filtered_chunks.append(graph.pull().to_ndarray().reshape(-1))
+                except Exception:
+                    break
+            if filtered_chunks:
+                arr_f32 = np.concatenate(filtered_chunks).astype(np.float32)
+    except Exception:
+        arr_f32 = None
+
+    if arr_f32 is None or len(arr_f32) == 0:
+        arr_f32 = arr_i16.astype(np.float32)
+
+    # RMS-anchored normalization (~4200 RMS / -17.8 dBFS) for consistent streamed sentence levels
+    act_mask = np.abs(arr_f32) > 120.0
+    if np.any(act_mask):
+        cur_rms = float(np.sqrt(np.mean(arr_f32[act_mask] ** 2)))
+        if cur_rms > 1.0:
+            gain = min(max(4200.0 / cur_rms, 0.35), 2.2)
+            arr_f32 = arr_f32 * gain
+
+    # Soft-knee peak limiter (ITU-T P.56 safe headroom <= 22000)
+    thresh, ceil = 19500.0, 22000.0
+    over = np.abs(arr_f32) > thresh
+    if np.any(over):
+        excess = np.abs(arr_f32[over]) - thresh
+        arr_f32[over] = np.sign(arr_f32[over]) * (thresh + (ceil - thresh) * np.tanh(excess / (ceil - thresh)))
+
+    # 5 ms PCM boundary fades (40 samples @ 8000 Hz) to prevent inter-sentence clicks
+    fade_len = min(int(0.005 * sample_rate), len(arr_f32) // 4)
+    if fade_len > 0:
+        arr_f32[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+        arr_f32[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+
+    conditioned = np.clip(arr_f32, -22000.0, 22000.0).astype(np.int16)
+    return conditioned.tobytes()
+
+
 def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf") -> tuple:
     """
-    Studio-Grade Anti-Aliased Resampling Pipeline for Telephony.
+    Studio-Grade Anti-Aliased Resampling & Telephony Conditioning Pipeline.
 
     Decodes any audio container (MP3, WAV, AAC, OGG) using PyAV and applies
     FFmpeg's libswresample polyphase Sinc anti-aliasing low-pass filter (cutoff 3.8 kHz)
-    when downsampling to 8000 Hz. Eliminates metallic, raspy, robotic aliasing artifacts.
+    when downsampling to 8000 Hz (skipping resampling if source is already 8000 Hz mono s16).
 
-    Applies ITU-T G.711 / P.56 compliant level normalization (target peak 22,000,
-    headroom -3.5 dBFS) to prevent phone speaker and DAC clipping.
+    Applies conservative telephony-band EQ (220 Hz HP + +3.5 dB @ 2500 Hz),
+    RMS-anchored sentence leveling, soft-knee headroom protection (<= 22,000),
+    and 5 ms boundary fades before single-pass G.711 u-law encoding.
 
     Returns:
         tuple (pcmu_bytes, raw_pcm16):
@@ -128,67 +203,64 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
         in_ch = 1
         fmt = "UNKNOWN"
 
-        # 1. Primary: miniaudio decoding (auto-detects MP3, WAV, FLAC, OGG without external DLL dependencies)
+        # 1. Primary: PyAV with libswresample polyphase Sinc anti-aliasing low-pass filter (cutoff 3.8 kHz)
+        # Prevents high-frequency aliasing mirrors and metallic rasp on telephony downsampling
         try:
-            import miniaudio
-            decoded = miniaudio.decode(
-                audio_bytes,
-                nchannels=1,
-                sample_rate=8000,
-                output_format=miniaudio.SampleFormat.SIGNED16
-            )
-            raw_pcm16 = decoded.samples.tobytes()
-            in_sr = decoded.sample_rate
-            in_ch = decoded.nchannels
-            if audio_bytes.startswith(b"ID3") or (len(audio_bytes) > 2 and audio_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2")):
-                fmt = "MP3"
-            elif audio_bytes.startswith(b"RIFF"):
-                fmt = "WAV"
-            elif audio_bytes.startswith(b"OggS"):
-                fmt = "OGG"
-            elif audio_bytes.startswith(b"fLaC"):
-                fmt = "FLAC"
-            else:
-                fmt = "MINIAUDIO_AUTO"
-        except Exception as ma_err:
-            # 2. Secondary fallback for raw WAV
+            import av
+            container = av.open(buf)
+            stream = container.streams.audio[0]
+            in_sr = stream.rate or 24000
+            in_ch = stream.channels or 1
+            fmt = container.format.name.upper()
+            already_8k_mono_s16 = (in_sr == 8000 and in_ch == 1 and getattr(stream.format, "name", "") == "s16")
+
+            resampler = None if already_8k_mono_s16 else av.AudioResampler(format="s16", layout="mono", rate=8000)
+            pcm_chunks = []
+            for frame in container.decode(audio=0):
+                if resampler is None:
+                    pcm_chunks.append(frame.to_ndarray().tobytes())
+                else:
+                    for r_frame in resampler.resample(frame):
+                        pcm_chunks.append(r_frame.to_ndarray().tobytes())
+            if resampler is not None:
+                for r_frame in resampler.resample(None):
+                    pcm_chunks.append(r_frame.to_ndarray().tobytes())
+            raw_pcm16 = b"".join(pcm_chunks)
+        except Exception as av_err:
+            # 2. Secondary fallback: miniaudio
             buf.seek(0)
             try:
-                with wave.open(buf, "rb") as wf:
-                    in_ch = wf.getnchannels()
-                    in_sw = wf.getsampwidth()
-                    in_sr = wf.getframerate()
-                    raw = wf.readframes(wf.getnframes())
-                    fmt = "WAV"
-                    if in_ch == 2:
-                        raw = audioop.tomono(raw, in_sw, 0.5, 0.5)
-                        in_ch = 1
-                    if in_sw != 2:
-                        raw = audioop.lin2lin(raw, in_sw, 2)
-                    if in_sr != 8000:
-                        raw, _ = audioop.ratecv(raw, 2, 1, in_sr, 8000, None)
-                    raw_pcm16 = raw
-            except Exception as wav_err:
-                # 3. Tertiary fallback: PyAV (e.g. on Linux VPS)
+                import miniaudio
+                decoded = miniaudio.decode(
+                    audio_bytes,
+                    nchannels=1,
+                    sample_rate=8000,
+                    output_format=miniaudio.SampleFormat.SIGNED16
+                )
+                raw_pcm16 = decoded.samples.tobytes()
+                in_sr = decoded.sample_rate
+                in_ch = decoded.nchannels
+                fmt = "MINIAUDIO"
+            except Exception as ma_err:
+                # 3. Tertiary fallback for raw WAV
                 buf.seek(0)
                 try:
-                    import av
-                    container = av.open(buf)
-                    stream = container.streams.audio[0]
-                    in_sr = stream.rate or 24000
-                    in_ch = stream.channels or 1
-                    fmt = container.format.name.upper()
-
-                    resampler = av.AudioResampler(format="s16", layout="mono", rate=8000)
-                    pcm_chunks = []
-                    for frame in container.decode(audio=0):
-                        for r_frame in resampler.resample(frame):
-                            pcm_chunks.append(r_frame.to_ndarray().tobytes())
-                    for r_frame in resampler.resample(None):
-                        pcm_chunks.append(r_frame.to_ndarray().tobytes())
-                    raw_pcm16 = b"".join(pcm_chunks)
-                except Exception as av_err:
-                    logger.error(f"[AUDIO_CONVERT] All audio decoders failed (miniaudio: {ma_err}, WAV: {wav_err}, PyAV: {av_err})")
+                    with wave.open(buf, "rb") as wf:
+                        in_ch = wf.getnchannels()
+                        in_sw = wf.getsampwidth()
+                        in_sr = wf.getframerate()
+                        raw = wf.readframes(wf.getnframes())
+                        fmt = "WAV"
+                        if in_ch == 2:
+                            raw = audioop.tomono(raw, in_sw, 0.5, 0.5)
+                            in_ch = 1
+                        if in_sw != 2:
+                            raw = audioop.lin2lin(raw, in_sw, 2)
+                        if in_sr != 8000:
+                            raw, _ = audioop.ratecv(raw, 2, 1, in_sr, 8000, None)
+                        raw_pcm16 = raw
+                except Exception as wav_err:
+                    logger.error(f"[AUDIO_CONVERT] All decoders failed: PyAV: {av_err}, miniaudio: {ma_err}, WAV: {wav_err}")
                     return b"", b""
         if not raw_pcm16:
             logger.warning("[AUDIO_CONVERT] Decoded PCM is empty.")
@@ -204,18 +276,17 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
             f"[AUDIO_CONVERT] input_rate={in_sr} output_rate=8000 input_format={fmt} output_format=PCM16_SINC"
         )
 
-        # 3. Trim excessive leading silence (keep nominal 50ms padding, never truncate trailing speech)
+        # 3. Trim excessive leading/trailing digital silence while preserving soft initial/final syllables
         FRAME_10MS = 160  # 10ms @ 8kHz 16-bit mono = 80 samples * 2 bytes = 160 bytes
-        SILENCE_THRESH = 80
+        SILENCE_THRESH = 60
 
         start_idx = 0
         while start_idx + FRAME_10MS <= len(raw_pcm16):
             if audioop.rms(raw_pcm16[start_idx:start_idx + FRAME_10MS], 2) > SILENCE_THRESH:
                 break
             start_idx += FRAME_10MS
-        start_idx = max(0, start_idx - (4 * FRAME_10MS))  # 40ms safety padding
+        start_idx = max(0, start_idx - (5 * FRAME_10MS))  # 50ms safety padding
 
-        # Only trim trailing pure digital silence (>200ms) with large safety margin (150ms) to ensure no speech is truncated
         end_idx = len(raw_pcm16)
         while end_idx - FRAME_10MS >= start_idx:
             if audioop.rms(raw_pcm16[end_idx - FRAME_10MS:end_idx], 2) > SILENCE_THRESH:
@@ -226,19 +297,15 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
         if end_idx > start_idx:
             raw_pcm16 = raw_pcm16[start_idx:end_idx]
 
-        # 4. Telephony Level Normalization (ITU-T P.56 compliance: peak <= 22,000, zero clipping)
-        peak = audioop.max(raw_pcm16, 2) if raw_pcm16 else 0
+        # 4. Telephony-band clarity conditioning, RMS-anchored sentence leveling, & 5ms boundary fades
+        raw_pcm16 = _condition_telephony_pcm16(raw_pcm16, sample_rate=8000)
+
         dur_trimmed = (len(raw_pcm16) / 2) / 8000.0 if raw_pcm16 else 0.0
+        norm_rms = audioop.rms(raw_pcm16, 2) if raw_pcm16 else 0
+        norm_peak = audioop.max(raw_pcm16, 2) if raw_pcm16 else 0
+        logger.info(f"[TTS_LEVEL] rms={norm_rms} peak={norm_peak} dur={dur_trimmed:.2f}s")
 
-        if peak > 0:
-            target_peak = 22000.0
-            factor = min(max(target_peak / float(peak), 0.75), 2.5)
-            raw_pcm16 = audioop.mul(raw_pcm16, 2, factor)
-            norm_rms = audioop.rms(raw_pcm16, 2)
-            norm_peak = audioop.max(raw_pcm16, 2)
-            logger.info(f"[TTS_LEVEL] factor={factor:.2f} rms={norm_rms} peak={norm_peak} dur={dur_trimmed:.2f}s")
-
-        # 5. Convert 16-bit signed PCM -> standard G.711 u-law (PCMU) bytes for pyVoIP RTP TX
+        # 5. Single-pass conversion: 16-bit signed PCM -> standard G.711 u-law (PCMU) bytes for pyVoIP RTP TX
         pcmu_bytes = audioop.lin2ulaw(raw_pcm16, 2)
         payload_bytes = len(pcmu_bytes)
 
@@ -391,6 +458,11 @@ def register_call(session: "SipCallSession"):
 
 def unregister_call(call_sid: str):
     _active_sip_calls.pop(call_sid, None)
+    try:
+        from src.services.context_service import context_service
+        context_service.clear_context(call_sid)
+    except Exception:
+        pass
 
 
 def active_call_count(organization_id: Optional[int] = None) -> int:
@@ -442,6 +514,30 @@ async def terminate_call(call_id: Optional[str] = None, reason: str = "LOCAL_HAN
             session._barge_in_event.set()
         except Exception:
             pass
+
+        # Drain any residual RTP audio frames in pyVoIP buffer before finalization to preserve complete tail
+        if hasattr(session, "pyvoip_call") and session.pyvoip_call:
+            try:
+                p_call = session.pyvoip_call
+                if hasattr(p_call, "RTPClients") and p_call.RTPClients:
+                    pmin = getattr(p_call.RTPClients[0], "pmin", None)
+                    if pmin is not None:
+                        drained_frames = 0
+                        while drained_frames < 20:  # Drain up to 400ms tail
+                            with pmin.bufferLock:
+                                unread = pmin.buffer.getbuffer().nbytes - pmin.buffer.tell()
+                            if unread < 160:
+                                break
+                            tail_bytes = pmin.read(160)
+                            if tail_bytes and len(tail_bytes) == 160 and tail_bytes != b"\x80" * 160:
+                                session.feed_audio(tail_bytes)
+                                drained_frames += 1
+                            else:
+                                break
+                        if drained_frames > 0:
+                            logger.info(f"[RECORDING_TAIL_DRAINED] call_id={session.call_sid} frames={drained_frames}")
+            except Exception as _drain_err:
+                logger.debug(f"[TAIL_DRAIN_NOTE] {_drain_err}")
 
         # 1. IMMEDIATELY & SYNCHRONOUSLY finalize recording to WAV and persist DB record
         try:
@@ -503,105 +599,16 @@ async def terminate_call(call_id: Optional[str] = None, reason: str = "LOCAL_HAN
     logger.info(f"[MONITOR_STOPPED] call_id={session.call_sid}")
     logger.info(f"[AI_SESSION_STOPPED] call_id={session.call_sid}")
 
+    try:
+        from src.services.context_service import context_service
+        context_service.clear_context(session.call_sid)
+    except Exception as _ce:
+        logger.warning(f"[CONTEXT_CLEANUP] Failed to clear context for {session.call_sid}: {_ce}")
+
     return {"status": "success", "call_id": session.call_sid, "reason": reason}
 
 
-class TwoWayCallRecorder:
-    """
-    Two-Way Call Recording Engine.
-
-    Synchronously captures and aligns:
-    1. Customer voice (RX from incoming RTP audio stream)
-    2. AI Receptionist voice (TX from TTS output)
-
-    Features:
-    - Drift-free sample-based timeline starting at call connect (T = 0.0s).
-    - Headroom-protected soft mix (0.90 headroom) preventing clipping on barge-in.
-    - True two-way standard 16-bit 8000 Hz mono WAV recording.
-    - Thread-safe audio feed for simultaneous RX and TX.
-    """
-    def __init__(self, sample_rate: int = 8000):
-        self.sample_rate = sample_rate
-        self.bytes_per_sample = 2  # 16-bit signed
-        self.bytes_per_sec = sample_rate * self.bytes_per_sample  # 16000 bytes/sec
-        self.start_time: Optional[float] = None
-        self._lock = threading.Lock()
-        self.customer_track = bytearray()
-        self.ai_track = bytearray()
-        self._finalized_wav: Optional[bytes] = None
-
-    def start(self, start_time: Optional[float] = None):
-        with self._lock:
-            self.start_time = start_time if start_time is not None else time.monotonic()
-            self.customer_track.clear()
-            self.ai_track.clear()
-            self._finalized_wav = None
-
-    def feed_customer_pcm16(self, pcm16_bytes: bytes, current_time: Optional[float] = None):
-        """Append incoming customer PCM16 audio at the current timeline position."""
-        if not pcm16_bytes:
-            return
-        with self._lock:
-            if self.start_time is None:
-                self.start_time = time.monotonic()
-            now = current_time if current_time is not None else time.monotonic()
-            target_offset = max(0, int((now - self.start_time) * self.sample_rate) * self.bytes_per_sample)
-            # Pad silence if customer stream had an idle gap (>40ms)
-            if len(self.customer_track) < target_offset - 640:
-                gap = target_offset - len(self.customer_track)
-                if gap % 2 != 0:
-                    gap += 1
-                self.customer_track.extend(b"\x00" * gap)
-            self.customer_track.extend(pcm16_bytes)
-
-    def feed_ai_pcm16(self, pcm16_bytes: bytes, current_time: Optional[float] = None):
-        """Append transmitted AI PCM16 audio at the current timeline position."""
-        if not pcm16_bytes:
-            return
-        with self._lock:
-            if self.start_time is None:
-                self.start_time = time.monotonic()
-            now = current_time if current_time is not None else time.monotonic()
-            target_offset = max(0, int((now - self.start_time) * self.sample_rate) * self.bytes_per_sample)
-            if len(self.ai_track) < target_offset:
-                gap = target_offset - len(self.ai_track)
-                if gap % 2 != 0:
-                    gap += 1
-                self.ai_track.extend(b"\x00" * gap)
-            self.ai_track.extend(pcm16_bytes)
-
-    def finalize(self) -> bytes:
-        """Mix both tracks with headroom limiting into a valid standard WAV."""
-        with self._lock:
-            if self._finalized_wav is not None:
-                return self._finalized_wav
-
-            total_len = max(len(self.customer_track), len(self.ai_track))
-            if total_len == 0:
-                total_len = self.bytes_per_sec  # 1 second minimum silence
-            if total_len % 2 != 0:
-                total_len += 1
-
-            c_padded = bytes(self.customer_track) + (b"\x00" * (total_len - len(self.customer_track)))
-            a_padded = bytes(self.ai_track) + (b"\x00" * (total_len - len(self.ai_track)))
-
-            import numpy as np
-            c = np.frombuffer(c_padded, dtype=np.int16).astype(np.float32)
-            a = np.frombuffer(a_padded, dtype=np.int16).astype(np.float32)
-
-            # Headroom-protected mix (0.90 headroom prevents clipping on barge-in)
-            mixed = np.clip(c * 0.90 + a * 0.90, -32768.0, 32767.0).astype(np.int16)
-
-            import io, wave
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(self.bytes_per_sample)
-                wf.setframerate(self.sample_rate)
-                wf.writeframes(mixed.tobytes())
-
-            self._finalized_wav = buf.getvalue()
-            return self._finalized_wav
+from src.services.call_recording_service import TwoWayCallRecorder, call_recording_service
 
 
 class SipCallSession:
@@ -761,7 +768,7 @@ class SipCallSession:
         self.language_change_timestamp = datetime.now(timezone.utc).isoformat()
 
         # ── Two-Way Synchronized Call Recorder ───────────────────
-        self.two_way_recorder = TwoWayCallRecorder(sample_rate=8000)
+        self.two_way_recorder = TwoWayCallRecorder(sample_rate=8000, call_sid=self.call_sid)
         self._recording_pcm_frames = bytearray()
 
         # ── Customer Live Audio Monitor Buffer (for Laptop/Browser playback) ──
@@ -1033,30 +1040,40 @@ class SipCallSession:
         if not audio_bytes or self.ended:
             return
 
+        # pyVoIP uses 8-bit unsigned PCM where 0x80 (128) is true telephone zero amplitude (silence).
+        # Unwritten/skipped buffer gaps in pyVoIP return 0x00 bytes.
+        # In signed PCM, 0x00 biases with -128 to -128, which lin2lin scales to -32768 (full negative clipping burst!).
+        # Sanitize uninitialized 0x00 buffer reads into true telephone zero (0x80) to eliminate clipping pops:
+        if audio_bytes == b"\x00" * len(audio_bytes):
+            audio_bytes = b"\x80" * len(audio_bytes)
+        elif b"\x00" in audio_bytes:
+            audio_bytes = audio_bytes.replace(b"\x00", b"\x80")
+
         # Convert pyVoIP 8-bit unsigned PCM -> 16-bit signed Linear PCM (8000 Hz mono)
         try:
             s8  = audioop.bias(audio_bytes, 1, -128)
-            s16 = audioop.lin2lin(s8, 1, 2)
+            raw_s16 = audioop.lin2lin(s8, 1, 2)
         except Exception:
             try:
-                s16 = audioop.ulaw2lin(audio_bytes, 2)
+                raw_s16 = audioop.ulaw2lin(audio_bytes, 2)
             except Exception:
                 return
 
-        # Adaptive Telephony AGC for Customer Voice Clarity & High-Precision STT
+        # Two-Way Synchronized Call Recording: Record pristine, natural customer audio without AGC artifacts
+        try:
+            if hasattr(self, "two_way_recorder"):
+                self.two_way_recorder.feed_customer_pcm16(raw_s16)
+            self._recording_pcm_frames.extend(raw_s16)
+        except Exception:
+            pass
+
+        # Adaptive Telephony AGC for Customer Voice Clarity & High-Precision STT only
+        s16 = raw_s16
         cust_rms = audioop.rms(s16, 2)
         if cust_rms > 100:  # Active customer voice above background noise floor
             if cust_rms < 2400:
                 boost = min(2400.0 / float(cust_rms), 2.5)
                 s16 = audioop.mul(s16, 2, boost)
-
-        # Two-Way Synchronized Call Recording (unclipped, natural customer audio)
-        try:
-            if hasattr(self, "two_way_recorder"):
-                self.two_way_recorder.feed_customer_pcm16(s16)
-            self._recording_pcm_frames.extend(s16)
-        except Exception:
-            pass
 
         # Echo suppression & noise floor adaptation
         rms = _frame_rms(audio_bytes)
@@ -1127,6 +1144,11 @@ class SipCallSession:
                 self._ai_speaking = False
                 self._ai_speaking_until = 0.0
                 self._barge_in_event.set()
+                if hasattr(self, "two_way_recorder") and self.two_way_recorder:
+                    try:
+                        self.two_way_recorder.on_barge_in()
+                    except Exception:
+                        pass
                 if self.audio_clear_callback:
                     try:
                         self.audio_clear_callback()
@@ -1185,9 +1207,16 @@ class SipCallSession:
             logger.info(f"[STT] Duplicate utterance_id/event ignored: {event_key}")
             return
 
-        # Suppress duplicate identical/near-identical transcript arriving within 1.5s
-        if clean_text and clean_text == clean_last and (now - getattr(self, "_last_transcript_time", 0.0)) < 1.5:
+        # Suppress duplicate identical/near-identical transcript arriving within 1.5s (only if AI has not spoken in between)
+        last_ai_end = getattr(self, "_last_ai_speak_end_time", 0.0)
+        last_tr_time = getattr(self, "_last_transcript_time", 0.0)
+        if clean_text and clean_text == clean_last and (now - last_tr_time) < 1.5 and last_ai_end < last_tr_time:
             logger.info(f"[STT] Duplicate transcript within 1.5s ignored: '{text}' utt_id={utt_id}")
+            return
+
+        # If this is a stale shorter prefix of the already-processed full turn within 1.2s, ignore it
+        if clean_last and clean_text and len(clean_text) < len(clean_last) and clean_last.startswith(clean_text) and (now - last_tr_time) < 1.2:
+            logger.info(f"[STT] Stale lagging fragment ignored (full turn already accepted): '{text}' utt_id={utt_id}")
             return
 
         self._processed_utt_ids.append(utt_id)
@@ -1811,6 +1840,20 @@ class SipCallSession:
     async def _run_ai_pipeline(self, transcription: str, metrics: Dict[str, Any] = None):
         if self.ended or not transcription or not transcription.strip():
             return
+
+        # Immediate abort of any in-flight LLM streaming or audio playback before waiting for lock
+        if getattr(self, "_active_stream_abort", None):
+            try:
+                self._active_stream_abort.set()
+            except Exception:
+                pass
+        self._barge_in_event.set()
+        if self.audio_clear_callback:
+            try:
+                self.audio_clear_callback()
+            except Exception:
+                pass
+
         async with self._pipeline_lock:
             if self.ended:
                 return
@@ -2087,6 +2130,11 @@ class SipCallSession:
                     self._messages.append({"role": "user", "text": transcription, "intent": intent_name})
                     self.session_history.append({"role": "user", "text": transcription})
                     self.session_history.append({"role": "model", "text": response_text})
+                    try:
+                        from src.services.context_service import context_service
+                        context_service.process_ai_turn(call_id=self.call_sid, response_text=response_text, session=self.booking_session)
+                    except Exception as _ce:
+                        logger.warning(f"[CONTEXT] process_ai_turn error: {_ce}")
                     asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", transcription, intent_name))
 
                     metrics["response_id"] = response_id
@@ -2098,29 +2146,24 @@ class SipCallSession:
                     if not is_lead_mode:
                         await self._handle_booking_confirmed_termination()
                     return
-        # Extract and persist active discussion topic across turns
-        _TOPIC_CANDIDATES = [
-            ("galaxy chat", "Galaxy Chat"),
-            ("galaxy", "Galaxy Chat"),
-            ("ai voice agent", "AI Voice Agent"),
-            ("voice agent", "AI Voice Agent"),
-            ("call center", "Call Center Automation"),
-            ("receptionist", "AI Receptionist"),
-            ("ai receptionist", "AI Receptionist"),
-            ("crm", "CRM Platform"),
-            ("erp", "ERP Software"),
-            ("hrms", "HRMS Platform"),
-            ("survey", "Survey Platform"),
-            ("website", "Website Development"),
-            ("custom software", "Custom Software"),
-            ("business software", "Business Software"),
-        ]
-        for kw, canonical in _TOPIC_CANDIDATES:
-            if kw in txt_lower:
-                self.booking_session.current_topic = canonical
-                self.booking_session.booking_data["current_topic"] = canonical
-                self.booking_session.booking_data["last_discussed_product"] = canonical
-                break
+
+        # Update and persist active discussion topic and context dynamically
+        try:
+            from src.services.context_service import context_service
+            ctx = context_service.process_user_turn(
+                call_id=self.call_sid,
+                text=transcription,
+                intent=getattr(self.booking_session, "intent", None),
+                organization_id=self.organization_id or 1,
+                session=self.booking_session,
+                history=self.session_history,
+            )
+            if ctx.active_topic:
+                self.booking_session.current_topic = ctx.active_topic
+                self.booking_session.booking_data["current_topic"] = ctx.active_topic
+                self.booking_session.booking_data["last_discussed_product"] = ctx.active_topic
+        except Exception as _ctx_err:
+            logger.warning(f"[CONTEXT_SERVICE] process_user_turn error: {_ctx_err}")
 
         is_informational_query = (
             any(q in txt_lower for q in [
@@ -2158,21 +2201,47 @@ class SipCallSession:
             "callback pannunga", "call pannunga", "team callback pannunga",
             "pesanum ungal team kooda", "pesanum unga team", "team contact pannattum"
         ])
+        demo_rejection_phrases = [
+            "don't want any demo", "dont want any demo", "don't want a demo", "dont want a demo",
+            "no demo", "no demos", "not interested in a demo", "not interested in scheduling",
+            "i just want information", "just want information", "don't book anything", "dont book anything",
+            "no appointment", "i don't want to book", "dont want to book", "not now",
+            "no need demo", "no demo please", "don't want to schedule", "dont want to schedule",
+            "not looking for demo", "just exploring", "just looking", "no i don't want a demo",
+            "no i dont want any demo", "no i don't want any demo", "i don't need a demo",
+            "no demo needed", "don't want to book anymore", "dont want to book anymore",
+            "i don't want any appointment", "dont want any appointment", "no appointment needed",
+            "no scheduling", "don't schedule", "dont schedule"
+        ]
+        demo_rejection_detected = (
+            any(p in txt_lower for p in demo_rejection_phrases)
+            or (txt_lower.startswith("no") and any(w in txt_lower for w in ["demo", "demos", "booking", "schedule", "appointment"]) and not any(w in txt_lower for w in ["problem", "worries"]))
+        )
+
+        has_rejected_demo_previously = bool(getattr(self.booking_session, "booking_rejected", False))
+        
         has_date_time_booking_intent = (
-            any(w in txt_lower for w in ["today", "tomorrow", "appointment", "booking", "slot", "schedule", "demo", "meeting", "consultation"])
+            not demo_rejection_detected
+            and not has_rejected_demo_previously
+            and any(w in txt_lower for w in ["today", "tomorrow", "appointment", "booking", "slot", "schedule", "demo", "meeting", "consultation"])
             and bool(re.search(r'\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b', txt_lower))
             and any(w in txt_lower for w in ["am", "pm", "clock", "morning", "afternoon", "evening", ":", "at", "for"])
         )
+        explicit_booking_phrases = [
+            "book an appointment", "book appointment", "schedule an appointment", "make an appointment",
+            "book a slot", "book a demo", "schedule a demo", "schedule demo", "book demo",
+            "arrange a demo", "arrange demo", "want a demo", "want to schedule a demo",
+            "want to book a demo", "like to schedule a demo", "like to book a demo",
+            "please book a demo", "demonstrate the product", "product demonstration",
+            "reserve a slot", "reserve an appointment", "want to book an appointment",
+            "need an appointment", "i want an appointment", "i need an appointment",
+            "i would like to schedule a demo", "i would like a demo"
+        ]
         is_explicit_appointment = (
-            any(k in txt_lower for k in [
-                "book an appointment", "book appointment", "schedule an appointment", "make an appointment",
-                "book a slot", "book my", "reserve", "want to book an appointment", "need an appointment",
-                "i want an appointment", "i need an appointment"
-            ])
-            or is_demo_intent
-            or (is_demo_keyword and any(w in txt_lower for w in ["at", "on", "tomorrow", "today", "pm", "am", "clock", "date", "time"]))
+            any(k in txt_lower for k in explicit_booking_phrases)
+            or (is_demo_intent and not demo_rejection_detected)
             or has_date_time_booking_intent
-        ) and not is_informational_query and not is_callback_keyword
+        ) and not is_informational_query and not is_callback_keyword and not demo_rejection_detected
         is_booking_keyword = is_explicit_appointment
 
         if is_callback_keyword:
@@ -2185,7 +2254,11 @@ class SipCallSession:
                 f"\n  workflow_mode=LEAD_COLLECTION"
             )
         elif is_explicit_appointment:
+            self.booking_session.booking_consent = True
+            self.booking_session.booking_rejected = False
             self.booking_session.workflow_mode = "APPOINTMENT_BOOKING"
+            if self.booking_session.state == BookingState.IDLE:
+                self.booking_session.state = BookingState.BOOKING_STARTED
             if is_demo_keyword:
                 self.booking_session.booking_type = "SALES_DEMO"
                 target_service = getattr(self.booking_session, "current_topic", None) or "Product Demo"
@@ -2193,6 +2266,12 @@ class SipCallSession:
                 self.booking_session.booking_data["service"] = target_service
                 self.booking_session.booking_data["interested_service"] = target_service
                 self.booking_session.booking_data["requirement"] = target_service
+        elif demo_rejection_detected:
+            self.booking_session.booking_rejected = True
+            self.booking_session.booking_consent = False
+            self.booking_session.state = BookingState.IDLE
+            self.booking_session.booking_data["booking_rejected"] = True
+            is_booking_keyword = False
 
         # 1. Immediate Intent & Emotion Detection
         intent_name = "general_question"
@@ -2285,12 +2364,21 @@ class SipCallSession:
             await self._speak(cancel_msg, intent_name, metrics)
             return
 
+        if intent_name == "demo_rejection":
+            demo_rejection_detected = True
+            self.booking_session.booking_rejected = True
+            self.booking_session.booking_consent = False
+            self.booking_session.state = BookingState.IDLE
+            self.booking_session.booking_data["booking_rejected"] = True
+            is_booking_keyword = False
+
         # 2. Check for Topic/Intent Switch vs Booking Flow
         # CRITICAL: Never let NLP intent misclassifications ("greeting", "general_question", etc.)
         # override an active booking state when the customer is answering a booking prompt (e.g. name, phone, email, date, time).
         is_intent_switch = (
-            intent_name in ("emergency/urgent request", "transfer request", "product_information", "service_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information")
-            or (not self.booking_session.is_active() and (is_informational_query or intent_name in ("department_list", "doctor_list", "service_information", "product_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information", "general_question", "faq")))
+            demo_rejection_detected
+            or intent_name in ("emergency/urgent request", "transfer request", "product_information", "service_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information", "demo_rejection")
+            or (not (self.booking_session.is_active() and getattr(self.booking_session, "booking_consent", False)) and (is_informational_query or intent_name in ("department_list", "doctor_list", "service_information", "product_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information", "general_question", "faq")))
             or booking_state_service.check_and_handle_intent_switch(self.booking_session, intent_name, transcription)
         )
 
@@ -2385,18 +2473,42 @@ class SipCallSession:
                     await self._speak(ack_msg, "closing_ack", metrics)
                     return
         else:
-            is_active_or_triggered = (self.booking_session.is_active() or is_booking_keyword or is_callback_keyword or intent_name == "callback")
+            is_active_or_triggered = (
+                (self.booking_session.is_active() and getattr(self.booking_session, "booking_consent", False))
+                or is_booking_keyword
+                or is_callback_keyword
+                or intent_name == "callback"
+            ) and not demo_rejection_detected and not getattr(self.booking_session, "booking_rejected", False)
             should_route_booking = not is_intent_switch and is_active_or_triggered
+
+        # If customer explicitly rejected demo/appointment, and didn't ask an informational question, acknowledge politely and exit booking
+        if demo_rejection_detected and not is_informational_query and not any(w in txt_lower for w in ["what", "how", "why", "when", "tell", "explain", "features", "products", "services", "engine"]):
+            lang = getattr(self.booking_session, "conversation_language", getattr(self, "current_lang", "en"))
+            if lang in ("ta", "tanglish", "ta_mix"):
+                ack_msg = "நிச்சயமா, எந்த பிரச்சனையும் இல்ல! உங்களுக்கு என்ன விவரம் வேணுமோ நான் இங்கேயே விளக்குறேன். என்ன தெரிஞ்சுக்கணும் சொல்லுங்க?"
+            else:
+                ack_msg = "Of course, no problem! I can explain all the features right here. What would you like to know about our products?"
+            self.session_history.append({"role": "user", "text": transcription})
+            self.session_history.append({"role": "model", "text": ack_msg})
+            metrics["response_id"] = response_id
+            metrics["ai_end"] = time.monotonic()
+            metrics["ai_latency"] = metrics["ai_end"] - t_ai_start
+            await self._speak(ack_msg, "demo_rejection_ack", metrics)
+            return
 
         is_lead_wf = getattr(self.booking_session, "workflow_mode", None) == "LEAD_COLLECTION" or intent_name == "callback"
         selected_wf = ("LEAD_COLLECTION" if is_lead_wf else "APPOINTMENT_BOOKING") if should_route_booking else ("STAFF_DIRECTORY" if intent_name in ("staff_lookup", "staff_availability", "doctor_information") else "RAG_KNOWLEDGE_BASE")
         logger.info(
-            f"\n[INTENT_ROUTING]"
+            f"\n[INTENT_ROUTING_DECISION]"
             f"\n  caller_utterance='{transcription}'"
             f"\n  detected_intent='{intent_name}'"
+            f"\n  demo_rejection_detected={demo_rejection_detected}"
+            f"\n  booking_consent={getattr(self.booking_session, 'booking_consent', False)}"
+            f"\n  booking_rejected={getattr(self.booking_session, 'booking_rejected', False)}"
             f"\n  selected_workflow='{selected_wf}'"
+            f"\n  should_route_booking={should_route_booking}"
             f"\n  active_business_type='{getattr(self, 'business_type', 'GENERAL')}'"
-            f"\n  routing_reason='{'active_session_or_keyword' if should_route_booking else 'intent_classification'}'"
+            f"\n  routing_reason='{'active_session_with_consent' if should_route_booking else ('demo_rejection' if demo_rejection_detected else 'intent_classification')}'"
         )
 
         # 1b. Genuine End-of-Call Detection (Graceful Hangup after Thank You / Goodbye)
@@ -2458,6 +2570,11 @@ class SipCallSession:
             self._messages.append({"role": "user", "text": transcription, "intent": intent_name})
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": response_text})
+            try:
+                from src.services.context_service import context_service
+                context_service.process_ai_turn(call_id=self.call_sid, response_text=response_text, session=self.booking_session)
+            except Exception as _ce:
+                logger.warning(f"[CONTEXT] process_ai_turn error: {_ce}")
             asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", transcription, intent_name))
 
             metrics["response_id"] = response_id
@@ -2640,7 +2757,15 @@ class SipCallSession:
             rag_query = transcription
             cur_topic_val = getattr(self.booking_session, "current_topic", None) or getattr(self.booking_session, "booking_data", {}).get("current_topic")
             if cur_topic_val:
-                elliptical_indicators = ["advantages", "advantage", "benefit", "benefits", "features", "feature", "cost", "price", "pricing", "how does it work", "how it works", "tell me more", "explain more", "what does it do", "details"]
+                elliptical_indicators = [
+                    "advantages", "advantage", "benefit", "benefits", "features", "feature",
+                    "cost", "price", "pricing", "how does it work", "how it works", "tell me more",
+                    "tell more", "explain more", "what does it do", "details", "continue",
+                    "continue my last conversation", "continue where we stopped", "continue the conversation",
+                    "continue conversation", "still more", "what else", "that solution", "the solution",
+                    "about that", "its features", "you were telling me about", "explain that",
+                    "explain about that", "more about", "tell me about that"
+                ]
                 if any(w in txt_lower for w in elliptical_indicators) and cur_topic_val.lower() not in txt_lower:
                     rag_query = f"{cur_topic_val} {transcription}"
 
@@ -2803,11 +2928,10 @@ class SipCallSession:
 
                         buffer = (accum + " " + buffer[last_end:]).strip() if accum else buffer[last_end:]
 
-                    # Stream finished: check residual buffer
+                    # Stream finished: check residual buffer (preserve short closing phrases >= 2 words, skip isolated filler words)
                     if buffer.strip() and not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
                         cand_final = clean_markdown_for_voice(buffer.strip())
-                        # Only enqueue if it forms a substantive thought (>=3 words), avoiding fragments like 'On'
-                        if cand_final and len(cand_final.split()) >= 3 and len(cand_final) >= 12:
+                        if cand_final and len(cand_final.split()) >= 2 and len(cand_final) >= 6:
                             try:
                                 loop.call_soon_threadsafe(sentence_queue.put_nowait, cand_final)
                             except RuntimeError:
@@ -2890,7 +3014,7 @@ class SipCallSession:
 
             self._ai_speaking = False
             self._last_ai_speak_end_time = time.monotonic()
-            self._ai_speaking_until = time.monotonic() + 0.15
+            self._ai_speaking_until = 0.0
 
             full_response = " ".join(full_response_parts).strip()
             metrics["ai_end"]        = time.monotonic()
@@ -2959,6 +3083,11 @@ class SipCallSession:
                     f"\n  language_validation_result={val_res}"
                 )
                 self.session_history.append({"role": "model", "text": full_response})
+                try:
+                    from src.services.context_service import context_service
+                    context_service.process_ai_turn(call_id=self.call_sid, response_text=full_response, session=self.booking_session)
+                except Exception as _ce:
+                    logger.warning(f"[CONTEXT] process_ai_turn error: {_ce}")
 
                 # Emit single authoritative final AI_RESPONSE event for the logical turn
                 try:
@@ -3453,6 +3582,11 @@ class SipCallSession:
                                         logger.info(f"[CALL_ENDED] Call {self.call_sid} ended during playback")
                                         return
                                     logger.info(f"[PLAYBACK_INTERRUPTED] Customer spoke - interrupted playback sleep call_id={self.call_sid}")
+                                    if hasattr(self, "two_way_recorder") and self.two_way_recorder:
+                                        try:
+                                            self.two_way_recorder.on_barge_in()
+                                        except Exception:
+                                            pass
                                     if self.audio_clear_callback and not self.ended:
                                         try:
                                             self.audio_clear_callback()
@@ -3467,6 +3601,11 @@ class SipCallSession:
 
                     elif self._barge_in_event.is_set() and not is_switch_or_greeting:
                         logger.info("[BARGE_IN] Customer spoke - dropping AI audio")
+                        if hasattr(self, "two_way_recorder") and self.two_way_recorder:
+                            try:
+                                self.two_way_recorder.on_barge_in()
+                            except Exception:
+                                pass
                         self._ai_speaking = False
                         self._last_ai_speak_end_time = time.monotonic()
                 except Exception as e:
@@ -3649,7 +3788,7 @@ class SipCallSession:
         finally:
             self._ai_speaking = False
             self._last_ai_speak_end_time = time.monotonic()
-            self._ai_speaking_until = time.monotonic() + 0.15
+            self._ai_speaking_until = 0.0
             if not self.ended:
                 await self._emit_status("listening")
 
@@ -3810,8 +3949,15 @@ class SipCallSession:
 
                 try:
                     rec_bytes = None
+                    caller_bytes = None
+                    ai_bytes = None
                     if hasattr(self, "two_way_recorder") and self.two_way_recorder:
-                        rec_bytes = self.two_way_recorder.finalize()
+                        try:
+                            rec_bytes = self.two_way_recorder.finalize()
+                            caller_bytes = self.two_way_recorder.get_customer_track_wav()
+                            ai_bytes = self.two_way_recorder.get_ai_track_wav()
+                        except Exception as rec_e:
+                            logger.warning(f"[RECORDING] two_way_recorder finalize error: {rec_e}")
 
                     if not rec_bytes and self._recording_pcm_frames:
                         buf = io.BytesIO()
@@ -3823,19 +3969,29 @@ class SipCallSession:
                         rec_bytes = buf.getvalue()
 
                     if rec_bytes and len(rec_bytes) > 44:
-                        rec_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads", "recordings"))
-                        os.makedirs(rec_dir, exist_ok=True)
-                        rec_path = os.path.join(rec_dir, f"{self.call_sid}.wav")
-                        with open(rec_path, "wb") as wf:
-                            wf.write(rec_bytes)
-                        rec_url = f"/uploads/recordings/{self.call_sid}.wav"
-                        rec_file_size = len(rec_bytes)
-                        rec_duration_sec = max(1, (len(rec_bytes) - 44) // 16000)
+                        rec_save_info = call_recording_service.save_recording(
+                            call_sid=self.call_sid,
+                            wav_bytes=rec_bytes,
+                            caller_bytes=caller_bytes,
+                            ai_bytes=ai_bytes,
+                            save_channels=True,
+                        )
+                        rec_path = rec_save_info["file_path"]
+                        rec_url = rec_save_info["relative_url"]
+                        rec_file_size = rec_save_info["file_size"]
+                        rec_duration_sec = int(rec_save_info["duration_sec"])
                         if duration_secs == 0:
                             mins, secs = divmod(rec_duration_sec, 60)
                             duration_str = f"{mins:02d}:{secs:02d}"
                         rec_status = "COMPLETED"
-                        logger.info(f"[RECORDING] Saved {len(rec_bytes)} bytes two-way call recording ({rec_duration_sec}s) -> {rec_path}")
+
+                        # Run automated QC and generate non-destructive enhanced version
+                        try:
+                            qc_res = call_recording_service.run_recording_qc(rec_path, call_sid=self.call_sid)
+                            logger.info(f"[RECORDING_QC] call_sid={self.call_sid} status={qc_res.status} score={qc_res.quality_score:.1f}")
+                            call_recording_service.generate_enhanced_recording(rec_path)
+                        except Exception as qc_err:
+                            logger.warning(f"[RECORDING_QC_ERROR] {qc_err}")
                     else:
                         rec_status = "NOT_RECORDED"
                         rec_err = "No audio frames captured during call"
