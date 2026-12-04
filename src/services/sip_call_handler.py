@@ -104,12 +104,9 @@ def _frame_rms(data: bytes) -> float:
 
 def _condition_telephony_pcm16(raw_pcm16: bytes, sample_rate: int = 8000) -> bytes:
     """
-    Conservative telephony-band conditioning for live AI voice clarity over G.711 PCMU:
-    1. Gentle 220 Hz high-pass filter reduces wasted sub-300 Hz chest rumble that PSTN strips.
-    2. Gentle +3.5 dB presence boost centered at 2500 Hz improves consonant articulation.
-    3. RMS-anchored normalization (~4200 RMS / -17.8 dBFS) eliminates sentence-to-sentence volume jumps.
-    4. Soft-knee peak guard (threshold 19500, ceiling 22000) prevents DAC/codec clipping.
-    5. Smooth 5 ms boundary fade-in/fade-out prevents clicks between streamed sentences.
+    Transparent headroom guard & click-free boundary fade for live G.711 PCMU speech:
+    1. Linear peak-ceiling scaling ONLY if peak > 22000 (preserves natural waveform with zero EQ/tanh distortion).
+    2. Smooth 5 ms boundary fade-in/fade-out prevents clicks between streamed sentences.
     """
     if not raw_pcm16 or len(raw_pcm16) < 4:
         return raw_pcm16
@@ -119,55 +116,15 @@ def _condition_telephony_pcm16(raw_pcm16: bytes, sample_rate: int = 8000) -> byt
     if len(arr_i16) == 0:
         return raw_pcm16
 
-    arr_f32 = None
-    try:
-        import av
-        if len(arr_i16) >= 160:
-            graph = av.filter.Graph()
-            src = graph.add_abuffer(sample_rate=sample_rate, format="s16", layout="mono")
-            hp = graph.add("highpass", "f=220")
-            eq = graph.add("equalizer", "f=2500:t=q:w=1.1:g=3.5")
-            sink = graph.add("abuffersink")
-            src.link_to(hp)
-            hp.link_to(eq)
-            eq.link_to(sink)
-            graph.configure()
+    arr_f32 = arr_i16.astype(np.float32)
 
-            frame = av.AudioFrame.from_ndarray(arr_i16.reshape(1, -1), format="s16", layout="mono")
-            frame.sample_rate = sample_rate
-            graph.push(frame)
-            graph.push(None)
-            filtered_chunks = []
-            while True:
-                try:
-                    filtered_chunks.append(graph.pull().to_ndarray().reshape(-1))
-                except Exception:
-                    break
-            if filtered_chunks:
-                arr_f32 = np.concatenate(filtered_chunks).astype(np.float32)
-    except Exception:
-        arr_f32 = None
+    # Pure linear headroom protection (only attenuate if peak exceeds ITU-T P.56 ceiling 22000; never boost/distort)
+    peak = float(np.max(np.abs(arr_f32)))
+    if peak > 22000.0:
+        arr_f32 = arr_f32 * (22000.0 / peak)
 
-    if arr_f32 is None or len(arr_f32) == 0:
-        arr_f32 = arr_i16.astype(np.float32)
-
-    # RMS-anchored normalization (~4200 RMS / -17.8 dBFS) for consistent streamed sentence levels
-    act_mask = np.abs(arr_f32) > 120.0
-    if np.any(act_mask):
-        cur_rms = float(np.sqrt(np.mean(arr_f32[act_mask] ** 2)))
-        if cur_rms > 1.0:
-            gain = min(max(4200.0 / cur_rms, 0.35), 2.2)
-            arr_f32 = arr_f32 * gain
-
-    # Soft-knee peak limiter (ITU-T P.56 safe headroom <= 22000)
-    thresh, ceil = 19500.0, 22000.0
-    over = np.abs(arr_f32) > thresh
-    if np.any(over):
-        excess = np.abs(arr_f32[over]) - thresh
-        arr_f32[over] = np.sign(arr_f32[over]) * (thresh + (ceil - thresh) * np.tanh(excess / (ceil - thresh)))
-
-    # 5 ms PCM boundary fades (40 samples @ 8000 Hz) to prevent inter-sentence clicks
-    fade_len = min(int(0.005 * sample_rate), len(arr_f32) // 4)
+    # 5 ms PCM boundary fades (40 samples @ 8000 Hz) only on >= 40 ms chunks to avoid fading ultra-short fragments
+    fade_len = min(int(0.005 * sample_rate), len(arr_f32) // 4) if len(arr_f32) >= int(0.040 * sample_rate) else 0
     if fade_len > 0:
         arr_f32[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
         arr_f32[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
@@ -184,9 +141,8 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
     FFmpeg's libswresample polyphase Sinc anti-aliasing low-pass filter (cutoff 3.8 kHz)
     when downsampling to 8000 Hz (skipping resampling if source is already 8000 Hz mono s16).
 
-    Applies conservative telephony-band EQ (220 Hz HP + +3.5 dB @ 2500 Hz),
-    RMS-anchored sentence leveling, soft-knee headroom protection (<= 22,000),
-    and 5 ms boundary fades before single-pass G.711 u-law encoding.
+    Applies linear peak headroom protection (<= 22,000 when exceeded) and 5 ms
+    boundary fades without nonlinear saturation or EQ phase overshoot before single-pass G.711 u-law encoding.
 
     Returns:
         tuple (pcmu_bytes, raw_pcm16):
@@ -3010,6 +2966,7 @@ class SipCallSession:
                         if self.audio_clear_callback and not self.ended:
                             self.audio_clear_callback()
                 except asyncio.TimeoutError:
+                    self._flush_rtp_tail()
                     logger.info(f"[PLAYBACK_COMPLETED] call_id={self.call_sid} response_id={response_id} monotonic={time.monotonic():.4f}")
 
             self._ai_speaking = False
@@ -3154,6 +3111,14 @@ class SipCallSession:
                 await self._speak("I'm here to help. How can I assist you?", intent_name, metrics)
 
     # ── TTS + RTP TX ──────────────────────────────────────────────
+
+    def _flush_rtp_tail(self):
+        """Clean up any sub-frame (<160B) tail remaining after end-of-utterance playback."""
+        pycall = getattr(self, "pyvoip_call", None)
+        if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
+            pmout = getattr(pycall.RTPClients[0], "pmout", None)
+            if pmout is not None and hasattr(pmout, "flush_tail") and getattr(pmout, "queue_depth_bytes", 0) < 160:
+                pmout.flush_tail(160)
 
     async def _speak(self, text: str, intent: str = "", metrics: Dict[str, Any] = None):
         """
@@ -3533,6 +3498,13 @@ class SipCallSession:
                             seq_end = (seq_start + pkt_count) & 0xFFFF
 
                         tx_result = "SUCCESS"
+                        pmout_ref = None
+                        q_bytes_before = 0
+                        if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
+                            pmout_ref = getattr(pycall.RTPClients[0], "pmout", None)
+                            if pmout_ref is not None and hasattr(pmout_ref, "queue_depth_bytes"):
+                                q_bytes_before = pmout_ref.queue_depth_bytes
+
                         cb = self.audio_send_callback
                         if cb:
                             try:
@@ -3556,13 +3528,23 @@ class SipCallSession:
 
                         # Read true hardware transmit queue depth from authoritative RTP sender
                         q_depth = max(0, round((getattr(self, "_ai_speaking_until", 0.0) - time.monotonic()) * 50))
-                        if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
-                            real_rtp = pycall.RTPClients[0]
-                            real_q = getattr(getattr(real_rtp, "pmout", None), "queue_depth_packets", None)
+                        q_bytes_after = len(pcmu_bytes)
+                        if pmout_ref is not None:
+                            real_q = getattr(pmout_ref, "queue_depth_packets", None)
                             if real_q is not None:
                                 q_depth = real_q
+                            real_qb = getattr(pmout_ref, "queue_depth_bytes", None)
+                            if real_qb is not None:
+                                q_bytes_after = real_qb
+                        if tx_result != "SUCCESS":
+                            logger.warning(f"[RTP_TX_DROP] call_id={self.call_sid} response_id={resp_id} result={tx_result} expected_bytes={len(pcmu_bytes)}")
 
-                        logger.info(f"[RTP_PACKET_ENQUEUED] call_id={self.call_sid} response_id={resp_id} packets={pkt_count} audio_queue_depth={q_depth}")
+                        logger.info(
+                            f"[RTP_PACKET_ENQUEUED] call_id={self.call_sid} response_id={resp_id} "
+                            f"queued_bytes={len(pcmu_bytes)} packets={pkt_count} "
+                            f"queue_bytes_before={q_bytes_before} queue_bytes_after={q_bytes_after} "
+                            f"audio_queue_depth={q_depth} tx_result={tx_result}"
+                        )
                         logger.info(f"[PLAYBACK_STARTED] call_id={self.call_sid} response_id={resp_id} duration_s={audio_play_dur:.2f} monotonic={time.monotonic():.4f}")
 
                         # Feed AI speech to TwoWayCallRecorder for synchronized recording
@@ -3593,6 +3575,7 @@ class SipCallSession:
                                         except Exception:
                                             pass
                                 except asyncio.TimeoutError:
+                                    self._flush_rtp_tail()
                                     logger.info(f"[PLAYBACK_COMPLETED] call_id={self.call_sid} response_id={resp_id} monotonic={time.monotonic():.4f}")
 
                             self._ai_speaking = False

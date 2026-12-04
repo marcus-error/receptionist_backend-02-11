@@ -369,29 +369,53 @@ try:
                 self._buffer = bytearray()
                 self.rebuilding = False
 
-            def write(self, offset: int = 0, data: bytes = b"") -> None:
+            def write(self, *args, **kwargs) -> None:
+                """Support both write(data_bytes) and write(offset, data_bytes) signatures cleanly."""
+                data = kwargs.get("data", b"")
+                if not data:
+                    if len(args) == 1:
+                        if isinstance(args[0], (bytes, bytearray, memoryview)):
+                            data = bytes(args[0])
+                    elif len(args) >= 2:
+                        data = args[1]
                 if not data:
                     return
                 with self._lock:
                     self._buffer.extend(data)
 
             def read(self, length: int = 160) -> bytes:
+                """Pop a complete length-byte frame; retain partial (<length) tail until full frame accumulates."""
                 with self._lock:
                     buf_len = len(self._buffer)
                     if buf_len >= length:
                         packet = bytes(self._buffer[:length])
                         del self._buffer[:length]
                         return packet
-                    elif buf_len > 0:
-                        packet = bytes(self._buffer) + (b"\xff" * (length - buf_len))
-                        self._buffer.clear()
+                    # Retain incomplete partial frame in _buffer during transient stream underruns
+                    return b"\xff" * length
+
+            def flush_tail(self, length: int = 160) -> bytes:
+                """Pad and consume any trailing partial (<length) frame at end-of-utterance."""
+                with self._lock:
+                    buf_len = len(self._buffer)
+                    if buf_len == 0:
+                        return b""
+                    if buf_len >= length:
+                        packet = bytes(self._buffer[:length])
+                        del self._buffer[:length]
                         return packet
-                    else:
-                        return b"\xff" * length
+                    packet = bytes(self._buffer) + (b"\xff" * (length - buf_len))
+                    self._buffer.clear()
+                    return packet
 
             def clear(self) -> None:
                 with self._lock:
                     self._buffer.clear()
+
+            @property
+            def queue_depth_bytes(self) -> int:
+                with self._lock:
+                    return len(self._buffer)
 
             @property
             def queue_depth_packets(self) -> int:
@@ -427,6 +451,16 @@ try:
         pyVoIP.RTP.RTPClient.encode_pcma = _patched_encode_pcma
         pyVoIP.RTP.RTPClient.encodePCMA = _patched_encode_pcma
 
+        # Fix upstream pyVoIP bug where encode_packet calls encode_pcmu even when preference == PayloadType.PCMA
+        def _patched_encode_packet(self, payload: bytes) -> bytes:
+            if self.preference == pyVoIP.RTP.PayloadType.PCMA:
+                return self.encode_pcma(payload)
+            if self.preference == pyVoIP.RTP.PayloadType.PCMU:
+                return self.encode_pcmu(payload)
+            raise pyVoIP.RTP.RTPParseError("Unsupported codec (encode): " + str(self.preference))
+
+        pyVoIP.RTP.RTPClient.encode_packet = _patched_encode_packet
+
         # 3. Patch RTP trans thread: single authoritative sender with 20ms drift-free pacing and monotonic timestamps
         def _patched_trans(self):
             import time
@@ -446,12 +480,8 @@ try:
                 f"src={self.inIP}:{self.inPort} | payload_type={pt} | ssrc={self.outSSRC}"
             )
             
-            if hasattr(self, "sout") and self.sout:
-                try:
-                    self.sout.setblocking(True)
-                    self.sout.settimeout(0.05)
-                except Exception:
-                    pass
+            # Preserve non-blocking socket mode on shared self.sin/self.sout socket used concurrently by RTPClient.recv();
+            # non-blocking EAGAIN/EWOULDBLOCK on sendto is handled cleanly by the select.select retry below.
 
             while self.NSD:
                 payload = self.pmout.read(160)  # Read 160 PCMU bytes (20ms)
@@ -1381,29 +1411,7 @@ class SipRegistrar:
                 if getattr(pyVoIP, "DEBUG", False):
                     raise
         sip.SIPClient.recv = safe_recv
-
-        def monkey_rtp_start(self):
-            self.sin = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                self.sin.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            except Exception:
-                pass
-            self.sin.bind(('0.0.0.0', self.inPort))
-            self.sin.setblocking(False)
-            
-            # CRITICAL FOR NAT: Use the exact same socket for sending and receiving.
-            # This enables Symmetric RTP (the router maps the outbound traffic's source port 
-            # to our bound inPort, so inbound audio from the trunk can reach us).
-            self.sout = self.sin
-
-            r = Timer(0, self.recv)
-            r.name = "RTP Receiver"
-            r.start()
-            t = Timer(0, self.trans)
-            t.name = "RTP Transmitter"
-            t.start()
-            
-        rtp.RTPClient.start = monkey_rtp_start
+        # NOTE: Symmetric RTP socket setup is handled authoritatively by module-level _patched_rtp_start.
 
     def _register(self):
         """Perform SIP REGISTER and set up call handler."""

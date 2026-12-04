@@ -88,11 +88,10 @@ class TestLivePhoneVoiceClarity:
         assert abs(int(pcmu_decoded[0])) <= 50
         assert abs(int(pcmu_decoded[-1])) <= 50
 
-    def test_conservative_bass_reduction_and_presence_on_real_murf_greeting(self):
+    def test_clean_conditioning_preserves_murf_waveform_without_overshoot(self):
         """
-        Measure real Call 595 Murf AI greeting spectrum before/after live phone conditioning.
-        Verifies conservative bass reduction (<300 Hz), gentle presence boost (1000-3400 Hz),
-        zero clipping, and safe ITU-T P.56 peak ceiling.
+        Verify real Call 595 Murf AI greeting preserves waveform fidelity (corr >= 0.999),
+        does not amplify transient step jumps, keeps safe <= 22000 headroom, and avoids clipping.
         """
         rec_path = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "uploads", "recordings", "e57ec224-f104-4bd9-bbc6-86344fbe52d5_ai.wav")
@@ -103,32 +102,28 @@ class TestLivePhoneVoiceClarity:
         with wave.open(rec_path, "rb") as wf:
             raw = wf.readframes(48000)  # First 6 seconds (AI greeting)
         before_s16 = np.frombuffer(raw, dtype=np.int16)
-        bands_before = _band_energy_pct(before_s16)
 
         conditioned_bytes = _condition_telephony_pcm16(raw, sample_rate=8000)
         pcmu = audioop.lin2ulaw(conditioned_bytes, 2)
         after_s16 = np.frombuffer(audioop.ulaw2lin(pcmu, 2), dtype=np.int16)
-        bands_after = _band_energy_pct(after_s16)
 
-        # Conservative sub-200 Hz bass reduction
-        assert bands_after["0-200"] < bands_before["0-200"]
-        # Improved mid/presence consonant intelligibility (1000-3400 Hz)
-        assert (bands_after["1000-2500"] + bands_after["2500-3400"]) > (
-            bands_before["1000-2500"] + bands_before["2500-3400"]
-        )
-        # Safe headroom & zero clipping
+        corr = float(np.corrcoef(before_s16, after_s16)[0, 1])
+        jumps_before = int(np.sum(np.abs(np.diff(before_s16.astype(np.int32))) > 12000))
+        jumps_after = int(np.sum(np.abs(np.diff(after_s16.astype(np.int32))) > 12000))
+        assert corr >= 0.999
+        assert jumps_after <= jumps_before + 2
         assert np.max(np.abs(after_s16)) <= 22000
         assert np.sum(np.abs(after_s16) >= 32000) == 0
 
-    def test_streaming_sentence_level_consistency_and_5ms_fades(self):
+    def test_linear_headroom_and_5ms_fades_without_noise_pumping(self):
         """
-        Verify multiple streamed sentences maintain consistent RMS loudness (< 1 dB spread)
-        and taper to zero at 5 ms boundaries so joined RTP packets do not click.
+        Verify loud signals are attenuated cleanly within <= 22000 without tanh distortion,
+        quiet signals are NOT aggressively boosted, and 5 ms boundaries taper to zero.
         """
         sr = 8000
         t = np.linspace(0, 1.0, sr, endpoint=False)
         quiet_sentence = (np.sin(2 * np.pi * 500 * t) * 2800).astype(np.int16)
-        loud_sentence = (np.sin(2 * np.pi * 500 * t) * 18000).astype(np.int16)
+        loud_sentence = (np.sin(2 * np.pi * 500 * t) * 29000).astype(np.int16)
 
         _, pcm_q = convert_tts_to_pcmu_and_pcm16(_encode_wav(quiet_sentence, sr), tts_provider="murf")
         _, pcm_l = convert_tts_to_pcmu_and_pcm16(_encode_wav(loud_sentence, sr), tts_provider="murf")
@@ -136,12 +131,8 @@ class TestLivePhoneVoiceClarity:
         arr_q = np.frombuffer(pcm_q, dtype=np.int16).astype(np.float32)
         arr_l = np.frombuffer(pcm_l, dtype=np.int16).astype(np.float32)
 
-        rms_q = float(np.sqrt(np.mean(arr_q[np.abs(arr_q) > 120] ** 2)))
-        rms_l = float(np.sqrt(np.mean(arr_l[np.abs(arr_l) > 120] ** 2)))
-        diff_db = abs(20.0 * np.log10(rms_q / rms_l))
-
-        # Before RMS-anchored leveling, 18000 vs 2800 is a ~16 dB gap; after conditioning it is tightly leveled
-        assert diff_db < 3.0, f"Sentence-to-sentence volume jump too large: {diff_db:.2f} dB"
+        assert np.max(np.abs(arr_q)) <= 2850
+        assert np.max(np.abs(arr_l)) <= 22000
         assert abs(arr_q[0]) <= 10 and abs(arr_q[-1]) <= 10
         assert abs(arr_l[0]) <= 10 and abs(arr_l[-1]) <= 10
 
@@ -159,13 +150,56 @@ class TestLivePhoneVoiceClarity:
     def test_pcma_fallback_encoding_and_linux_platform_guard(self, monkeypatch):
         """
         Verify sip_registrar handles Linux platform without windll errors and
-        encodes PCMA (A-law) cleanly if PT=8 is ever called.
+        encode_packet dispatches PT=8 (PCMA) cleanly to encode_pcma (0xD5 silence).
         """
         import src.services.sip_registrar as sip_reg
         import pyVoIP.RTP
 
-        # Ensure RTPClient patches work & encode_pcma converts u-law silence 0xFF -> A-law silence 0xD5
+        # Ensure RTPClient patches work & encode_packet converts u-law silence 0xFF -> A-law silence 0xD5 when preference == PCMA
         sip_reg.get_registrar()
-        client = pyVoIP.RTP.RTPClient({0: pyVoIP.RTP.PayloadType.PCMU}, "127.0.0.1", 10002, "127.0.0.1", 10004, pyVoIP.RTP.TransmitType.SENDRECV)
-        alaw_silence = client.encode_pcma(b"\xff" * 160)
+        client = pyVoIP.RTP.RTPClient({8: pyVoIP.RTP.PayloadType.PCMA}, "127.0.0.1", 10002, "127.0.0.1", 10004, pyVoIP.RTP.TransmitType.SENDRECV)
+        alaw_silence = client.encode_packet(b"\xff" * 160)
         assert alaw_silence == b"\xd5" * 160
+
+    def test_rtp_transmit_queue_retains_partial_frames_and_supports_both_write_signatures(self):
+        """
+        Verify RTPTransmitQueue:
+        1. Accepts both write(data_bytes) and write(offset, data_bytes) without dropping audio.
+        2. Retains incomplete (< 160-byte) chunks across underruns instead of padding/clearing mid-stream.
+        3. flush_tail() cleanly pads and clears trailing bytes at end-of-utterance.
+        """
+        import src.services.sip_registrar as sip_reg
+        import pyVoIP.RTP
+
+        sip_reg.get_registrar()
+        client = pyVoIP.RTP.RTPClient({0: pyVoIP.RTP.PayloadType.PCMU}, "127.0.0.1", 10006, "127.0.0.1", 10008, pyVoIP.RTP.TransmitType.SENDRECV)
+        pmout = client.pmout
+
+        # Positional 1-arg write (like call.write_audio(pcm_bytes) / direct write) with 100 bytes (< 160)
+        pmout.write(b"\x10" * 100)
+        assert pmout.queue_depth_bytes == 100
+        # Underrun read returns 160 bytes of 0xFF silence WITHOUT discarding the buffered 100 bytes
+        assert pmout.read(160) == b"\xff" * 160
+        assert pmout.queue_depth_bytes == 100
+
+        # Positional 2-arg write (offset, data) appends 80 more bytes -> 180 total
+        pmout.write(100, b"\x20" * 80)
+        assert pmout.queue_depth_bytes == 180
+        pkt = pmout.read(160)
+        assert pkt == (b"\x10" * 100) + (b"\x20" * 60)
+        assert pmout.queue_depth_bytes == 20
+
+        # End-of-utterance tail cleanup pads remaining 20 bytes to 160 and drains queue
+        tail = pmout.flush_tail(160)
+        assert tail == (b"\x20" * 20) + (b"\xff" * 140)
+        assert pmout.queue_depth_bytes == 0
+
+    def test_symmetric_rtp_start_not_overridden_by_nat_patch(self):
+        """Verify _patch_pyvoip_for_nat leaves _patched_rtp_start intact and never forces blocking mode."""
+        import src.services.sip_registrar as sip_reg
+        import pyVoIP.RTP
+
+        reg = sip_reg.SipRegistrar.__new__(sip_reg.SipRegistrar)
+        before_start = pyVoIP.RTP.RTPClient.start
+        reg._patch_pyvoip_for_nat()
+        assert pyVoIP.RTP.RTPClient.start is before_start
