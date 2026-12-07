@@ -116,21 +116,18 @@ class CalendarVerificationService:
         if not txt:
             return fallback_date
 
-        if "day after tomorrow" in txt:
-            return today + timedelta(days=2)
-        if any(w in txt for w in ["tomorrow", "naalai", "nalai", "kal"]):
-            return today + timedelta(days=1)
-        if any(w in txt for w in ["today", "indru", "inru", "aaj"]):
-            return today
-        if "next week" in txt:
-            return today + timedelta(days=7)
-        if "next month" in txt:
-            return today + timedelta(days=30)
-
-        # 1. Check standard date string formats directly
+        # 1. Explicit calendar date strings FIRST (never let relative words in prior context override an explicit date like "March 12")
         for fmt in ("%d %b %Y", "%d %B %Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d"):
             try:
                 return datetime.strptime(txt.strip(), fmt).date()
+            except ValueError:
+                pass
+
+        # 1a. ISO YYYY-MM-DD inside text
+        date_match = re.search(r'\b(\d{4}-\d{2}-\d{2})\b', txt)
+        if date_match:
+            try:
+                return datetime.strptime(date_match.group(1), "%Y-%m-%d").date()
             except ValueError:
                 pass
 
@@ -146,7 +143,7 @@ class CalendarVerificationService:
                     except ValueError:
                         pass
 
-        # 2. Check Day + Month format (e.g., "22 Sep 2026", "22nd of September", "22 September 2026")
+        # 2. Check Day + Month format (e.g., "22 Sep 2026", "12 March", "22nd of September")
         day_month_match = re.search(
             r'\b(\d{1,2})(?:st|nd|rd|th)?[,\s]+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(\d{4}))?\b',
             txt
@@ -165,7 +162,7 @@ class CalendarVerificationService:
             except Exception:
                 pass
 
-        # 3. Check Month + Day format (e.g., "Sep 19", "September 19", "Sep 19 2026", "November 15, 2026")
+        # 3. Check Month + Day format (e.g., "March 12", "Sep 19", "September 19", "November 15, 2026")
         month_day_match = re.search(
             r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,\s]+(\d{1,2})(?:st|nd|rd|th)?(?:[,\s]+(\d{4}))?\b',
             txt
@@ -184,6 +181,18 @@ class CalendarVerificationService:
             except Exception:
                 pass
 
+        # 4. Relative date keywords with strict word boundaries
+        if "day after tomorrow" in txt:
+            return today + timedelta(days=2)
+        if re.search(r'\b(?:tomorrow|naalai|nalai|kal)\b', txt) or any(w in txt for w in ["நாளைக்கு", "நாளை"]):
+            return today + timedelta(days=1)
+        if re.search(r'\b(?:today|indru|inru|aaj)\b', txt) or any(w in txt for w in ["இன்று", "இன்னைக்கு"]):
+            return today
+        if "next week" in txt:
+            return today + timedelta(days=7)
+        if "next month" in txt:
+            return today + timedelta(days=30)
+
         days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
         for idx, day_name in enumerate(days):
             if re.search(r'\b' + day_name + r'\b', txt):
@@ -191,13 +200,6 @@ class CalendarVerificationService:
                 if days_ahead <= 0 or f"next {day_name}" in txt:
                     days_ahead += 7
                 return today + timedelta(days=days_ahead)
-
-        date_match = re.search(r'\b(\d{4}-\d{2}-\d{2})\b', txt)
-        if date_match:
-            try:
-                return datetime.strptime(date_match.group(1), "%Y-%m-%d").date()
-            except ValueError:
-                pass
 
         return fallback_date
 
@@ -266,7 +268,10 @@ class CalendarVerificationService:
             staff_names = [s.name for s in all_staff]
 
             doctor_name = self.extract_doctor(combined_text, known_staff=staff_names)
-            target_date = self.parse_date(combined_text, reference_now=reference_now)
+            # Parse date from the current utterance first so prior history's "tomorrow" never overrides an explicit date
+            target_date = self.parse_date(text, default=None, reference_now=reference_now)
+            if target_date is None:
+                target_date = self.parse_date(combined_text, reference_now=reference_now)
 
             time_regex = r'\b(\d{1,2}(?::\d{2})?\s*(?:to|-|–)\s*\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?))\b|\b(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?))\b|\b(\d{1,2}:\d{2})\b|\b(\d{1,2}\s*(?:[ap]\.?m\.?))\b|\b(after lunch|post lunch|this afternoon|afternoon|this evening|evening|this morning|morning|noon)\b'
             time_match = re.search(time_regex, text.lower())

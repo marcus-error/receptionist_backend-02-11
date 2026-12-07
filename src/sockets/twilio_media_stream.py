@@ -211,9 +211,10 @@ async def _play_text(websocket: WebSocket, stream_sid: str, text: str):
 
 def _tts_ulaw_8000(text: str) -> bytes:
     import requests
-    from src.config.env import settings
+    from src.config.env import settings, get_dynamic_env_value
 
-    if not settings.ELEVENLABS_API_KEY:
+    elevenlabs_key = get_dynamic_env_value("ELEVENLABS_API_KEY")
+    if not elevenlabs_key:
         raise RuntimeError("ELEVENLABS_API_KEY is not configured")
 
     app = _settings()
@@ -231,7 +232,7 @@ def _tts_ulaw_8000(text: str) -> bytes:
         url,
         params={"output_format": "ulaw_8000"},
         headers={
-            "xi-api-key": settings.ELEVENLABS_API_KEY,
+            "xi-api-key": elevenlabs_key,
             "accept": "audio/basic",
             "content-type": "application/json",
         },

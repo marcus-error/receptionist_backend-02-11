@@ -51,7 +51,8 @@ class STTService:
             self.model = _model_instance
             return
 
-        api_key = getattr(settings, "DEEPGRAM_API_KEY", None) or os.getenv("DEEPGRAM_API_KEY", "")
+        from src.config.env import get_dynamic_env_value
+        api_key = get_dynamic_env_value("DEEPGRAM_API_KEY", "") or ""
         if api_key:
             logger.info("[STT] Deepgram API key configured. Deepgram streaming is active as primary STT engine.")
             self.model = "deepgram"
@@ -97,7 +98,8 @@ class STTService:
                 return "నమస్కారం నాకు ఒక అపాయింట్‌మెంట్ బుక్ చేయాలి"
             return "Hello I want to book an appointment with Dr Smith tomorrow"
 
-        api_key = getattr(settings, "DEEPGRAM_API_KEY", None) or os.getenv("DEEPGRAM_API_KEY", "")
+        from src.config.env import get_dynamic_env_value
+        api_key = get_dynamic_env_value("DEEPGRAM_API_KEY", "") or ""
         model_name = getattr(settings, "DEEPGRAM_MODEL", "nova-3") or "nova-3"
         t0 = time.perf_counter()
 

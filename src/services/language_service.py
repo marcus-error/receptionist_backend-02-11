@@ -39,11 +39,9 @@ LANGUAGE_NAMES = {
     LANG_TELUGU: "Telugu",
 }
 
-# Provider voice mapping for the 5 supported languages
-# Murf natively supports en-IN, ta-IN, hi-IN.
-# Kannada (kn) and Telugu (te) route cleanly via native gTTS / fallback.
+# Provider voice mapping for the 5 supported languages (baseline defaults; overridden by .env config)
 TTS_VOICE_CONFIG = {
-    LANG_ENGLISH: {"voice_id": "en-IN-isha", "model": "GEN2", "provider": "murf"},
+    LANG_ENGLISH: {"voice_id": "en-IN-isha", "model": "GEN3", "provider": "murf"},
     LANG_TAMIL: {"voice_id": "ta-IN-iniya", "model": "GEN1", "provider": "murf"},
     LANG_HINDI: {"voice_id": "hi-IN-shweta", "model": "GEN1", "provider": "murf"},
     LANG_KANNADA: {"voice_id": "kn", "model": "default", "provider": "gtts"},
@@ -494,9 +492,69 @@ class LanguageDetectionService:
 
     def get_tts_voice_and_model(self, lang: str) -> Tuple[str, str, str]:
         """
-        Returns (voice_id, model_version, provider) for the specified language.
+        Returns (voice_id, model_version, provider) for the specified language,
+        respecting explicit .env provider and voice overrides without hardcoding secrets.
         """
-        cfg = TTS_VOICE_CONFIG.get(lang, TTS_VOICE_CONFIG[LANG_ENGLISH])
+        from src.config.env import get_dynamic_env_value
+
+        norm_lang = (lang or LANG_ENGLISH).lower().strip()
+        if norm_lang in ("ta", "tanglish", "ta_mix", "tamil"):
+            norm_lang = LANG_TAMIL
+        elif norm_lang in ("hi", "hinglish", "hindi"):
+            norm_lang = LANG_HINDI
+        elif norm_lang in ("kn", "kannada"):
+            norm_lang = LANG_KANNADA
+        elif norm_lang in ("te", "telugu"):
+            norm_lang = LANG_TELUGU
+        elif norm_lang not in TTS_VOICE_CONFIG:
+            norm_lang = LANG_ENGLISH
+
+        cfg = TTS_VOICE_CONFIG[norm_lang]
+        global_provider = (get_dynamic_env_value("TTS_PROVIDER", cfg["provider"]) or cfg["provider"]).lower().strip()
+
+        if norm_lang == LANG_ENGLISH:
+            provider = (get_dynamic_env_value("TTS_ENGLISH_PROVIDER", global_provider) or global_provider).lower().strip()
+            if provider == "sarvam":
+                voice_id = (
+                    get_dynamic_env_value("TTS_ENGLISH_VOICE_ID")
+                    or get_dynamic_env_value("SARVAM_TTS_ENGLISH_VOICE_ID")
+                    or get_dynamic_env_value("SARVAM_TTS_VOICE_ID")
+                    or "ishita"
+                )
+                model = get_dynamic_env_value("SARVAM_TTS_MODEL", "bulbul:v3") or "bulbul:v3"
+                return voice_id, model, "sarvam"
+            if provider == "murf":
+                from src.services.murf_tts import parse_voice_and_model
+                raw_voice = (
+                    get_dynamic_env_value("TTS_ENGLISH_VOICE_ID")
+                    or get_dynamic_env_value("MURF_VOICE_ID")
+                    or get_dynamic_env_value("TTS_VOICE_ID")
+                    or cfg["voice_id"]
+                )
+                raw_model = get_dynamic_env_value("MURF_MODEL_VERSION", cfg["model"]) or cfg["model"]
+                norm_voice, norm_model = parse_voice_and_model(raw_voice, raw_model)
+                if str(norm_model).upper() == "GEN2":
+                    norm_model = "GEN3"
+                return norm_voice, norm_model, "murf"
+            return cfg["voice_id"], cfg["model"], provider
+
+        if norm_lang == LANG_TAMIL:
+            provider = (get_dynamic_env_value("TTS_TAMIL_PROVIDER", cfg["provider"]) or cfg["provider"]).lower().strip()
+            if provider == "sarvam":
+                voice_id = (
+                    get_dynamic_env_value("TTS_TAMIL_VOICE_ID")
+                    or get_dynamic_env_value("SARVAM_TTS_TAMIL_VOICE_ID")
+                    or get_dynamic_env_value("SARVAM_TTS_VOICE_ID")
+                    or "ishita"
+                )
+                model = get_dynamic_env_value("SARVAM_TTS_MODEL", "bulbul:v3") or "bulbul:v3"
+                return voice_id, model, "sarvam"
+            if provider == "murf":
+                voice_id = get_dynamic_env_value("TTS_TAMIL_VOICE_ID") or cfg["voice_id"]
+                model = cfg["model"]
+                return voice_id, model, "murf"
+            return cfg["voice_id"], cfg["model"], provider
+
         return cfg["voice_id"], cfg["model"], cfg["provider"]
 
     def get_stt_language(self, lang: str) -> str:

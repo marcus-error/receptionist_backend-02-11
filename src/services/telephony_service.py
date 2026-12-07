@@ -756,9 +756,10 @@ class TelephonyService:
         })
 
         # Step 3: AI Voice Receptionist Engine
-        gemini_key = getattr(settings, "GEMINI_API_KEY", None)
-        xai_key = getattr(settings, "XAI_API_KEY", None)
-        llm_provider = getattr(settings, "LLM_PROVIDER", "xai")
+        from src.config.env import get_dynamic_env_value
+        gemini_key = get_dynamic_env_value("GEMINI_API_KEY")
+        xai_key = get_dynamic_env_value("XAI_API_KEY")
+        llm_provider = get_dynamic_env_value("LLM_PROVIDER", "xai") or "xai"
         has_llm = bool(gemini_key or xai_key or llm_provider in ["xai", "local", "grok", "ollama"])
         steps.append({
             "step": "3",

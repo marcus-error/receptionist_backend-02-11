@@ -28,10 +28,59 @@ import logging
 import os
 import secrets
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ENV_CANDIDATES = ("receptionist_backend-02-11/.env", "backend/.env", ".env")
+_LAST_DOTENV_STATE: tuple[Optional[str], Optional[float]] = (None, None)
+_PINNED_DOTENV_PATH: Optional[str] = None
+
+
+def find_active_dotenv_path(explicit_path: Optional[str] = None) -> Optional[str]:
+    """Return the first existing .env file path from explicit path, pinned path, or standard candidates."""
+    if explicit_path and os.path.isfile(explicit_path):
+        return str(Path(explicit_path).resolve())
+    if _PINNED_DOTENV_PATH and os.path.isfile(_PINNED_DOTENV_PATH):
+        return _PINNED_DOTENV_PATH
+    for candidate in _ENV_CANDIDATES:
+        if os.path.isfile(candidate):
+            return str(Path(candidate).resolve())
+    module_env = Path(__file__).resolve().parents[2] / ".env"
+    if module_env.is_file():
+        return str(module_env)
+    return None
+
+
+def sync_dotenv_if_changed(explicit_path: Optional[str] = None, force: bool = False) -> Optional[str]:
+    """
+    Load .env with override=True if forced or if the .env file changed on disk.
+    Returns the active .env path if loaded.
+    """
+    global _LAST_DOTENV_STATE, _PINNED_DOTENV_PATH
+    if explicit_path and os.path.isfile(explicit_path):
+        _PINNED_DOTENV_PATH = str(Path(explicit_path).resolve())
+    active_path = find_active_dotenv_path(explicit_path)
+    if not active_path:
+        if force:
+            load_dotenv(override=True)
+        return None
+    try:
+        mtime = os.path.getmtime(active_path)
+    except OSError:
+        mtime = None
+    if force or _LAST_DOTENV_STATE != (active_path, mtime):
+        load_dotenv(dotenv_path=active_path, override=True)
+        _LAST_DOTENV_STATE = (active_path, mtime)
+        return active_path
+    return None
+
+
+# Ensure .env overrides inherited shell env vars before Settings initialization
+sync_dotenv_if_changed(force=True)
 
 
 class Settings(BaseSettings):
@@ -214,6 +263,12 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     SARVAM_API_KEY: Optional[str] = None
     SARVAM_BASE_URL: str = "https://api.sarvam.ai"
+    SARVAM_TTS_ENDPOINT: str = "/text-to-speech"
+    SARVAM_TTS_MODEL: str = "bulbul:v3"
+    SARVAM_TTS_VOICE_ID: Optional[str] = None
+    SARVAM_TTS_TAMIL_VOICE_ID: Optional[str] = None
+    SARVAM_TTS_ENGLISH_VOICE_ID: Optional[str] = None
+    SARVAM_TTS_PACE: float = 1.08
 
     # ------------------------------------------------------------------
     # Emotion Detection (External API only)
@@ -223,18 +278,27 @@ class Settings(BaseSettings):
     EMOTION_API_TIMEOUT: float = 1.5
 
     # ------------------------------------------------------------------
-    # TTS Configuration (Murf AI / ElevenLabs / Local)
+    # TTS Configuration (Murf AI / Sarvam AI / ElevenLabs / Local)
     # ------------------------------------------------------------------
-    TTS_PROVIDER: str = "murf"  # "murf", "elevenlabs", "local", "gtts"
+    TTS_PROVIDER: str = "murf"  # "murf", "sarvam", "elevenlabs", "local", "gtts"
+    TTS_ENGLISH_PROVIDER: Optional[str] = None
+    TTS_ENGLISH_VOICE_ID: Optional[str] = None
+    TTS_TAMIL_PROVIDER: Optional[str] = None
+    TTS_TAMIL_VOICE_ID: Optional[str] = None
+    TTS_FALLBACK_ENABLED: bool = False
+    TTS_FALLBACK_PROVIDER: str = "gtts"
     TTS_MODEL: str = "default"
-    MURF_API_KEY: Optional[str] = "ap2_7a4fd792-2797-43cf-8815-bf7f5c1c009a"
-    MURF_VOICE_ID: str = "en-US-natalie"
-    MURF_MODEL: str = "GEN2"
+    TTS_VOICE_ID: Optional[str] = None
+    MURF_API_KEY: Optional[str] = None
+    MURF_VOICE_ID: Optional[str] = None
+    MURF_MODEL: str = "GEN3"
+    MURF_MODEL_VERSION: str = "GEN3"
     MURF_API_URL: str = "https://api.murf.ai/v1/speech/generate"
     ELEVENLABS_API_KEY: Optional[str] = None
     ELEVENLABS_VOICE_ID: str = "p9aflnsbBe1o0aDeQa97"
     ELEVENLABS_MODEL_ID: str = "eleven_multilingual_v2"
     TTS_SPEECH_SPEED: float = 1.0
+    MURF_VOICE_RATE: int = 8
 
     # ------------------------------------------------------------------
     # Email / SMTP
@@ -302,6 +366,16 @@ class Settings(BaseSettings):
     def validate_speed(cls, value):
         return max(0.5, min(2.0, value))
 
+    @field_validator("MURF_VOICE_RATE")
+    @classmethod
+    def validate_murf_rate(cls, value):
+        return max(-50, min(50, int(value)))
+
+    @field_validator("SARVAM_TTS_PACE")
+    @classmethod
+    def validate_sarvam_pace(cls, value):
+        return max(0.5, min(2.0, float(value)))
+
     @property
     def cors_origins(self) -> list[str]:
         return [x.strip() for x in self.CORS_ORIGINS.split(",") if x.strip()]
@@ -349,6 +423,63 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+def mask_secret_status(value: Optional[str]) -> str:
+    """Return a non-secret status string for logging key availability without exposing secrets."""
+    val = (value or "").strip()
+    if not val:
+        return "unset"
+    if len(val) <= 8:
+        return f"set(len={len(val)})"
+    return f"set(len={len(val)}, tail=***{val[-4:]})"
+
+
+def reload_env_settings(dotenv_path: Optional[str] = None, force: bool = True) -> Settings:
+    """
+    Reload .env with override=True, clear @lru_cache on get_settings, and refresh
+    the shared `settings` singleton in-place so all callers see updated keys.
+    """
+    sync_dotenv_if_changed(explicit_path=dotenv_path, force=force)
+    get_settings.cache_clear()
+    fresh = get_settings()
+    settings.__dict__.update(fresh.__dict__)
+    return settings
+
+
+def get_dynamic_env_value(key: str, default: Optional[str] = None) -> Optional[str]:
+    """
+    Dynamically resolve the latest config/API key value at call time.
+    Automatically syncs .env (override=True) if changed on disk, then checks live
+    os.environ before falling back to cached settings and default.
+    """
+    if sync_dotenv_if_changed(force=False):
+        get_settings.cache_clear()
+        fresh = get_settings()
+        settings.__dict__.update(fresh.__dict__)
+
+    env_val = os.getenv(key)
+    if env_val is not None and env_val.strip():
+        return env_val.strip()
+
+    attr_val = getattr(settings, key, None)
+    if attr_val is not None and str(attr_val).strip():
+        return str(attr_val).strip()
+
+    return default
+
+
+def get_dynamic_bool_value(key: str, default: bool = False) -> bool:
+    """Resolve a boolean environment/settings flag dynamically."""
+    raw = get_dynamic_env_value(key)
+    if raw is None:
+        return bool(default)
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
 
 
 def configure_logging():

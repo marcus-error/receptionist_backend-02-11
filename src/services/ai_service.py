@@ -81,7 +81,7 @@ class AIService:
             logger.warning(f"[GEMINI OBSOLETE] Model '{model}' not found (404). Placing in cooldown.")
             self._exhausted_gemini_models[model] = time.monotonic() + 86400.0
 
-    def _build_gemini_config(self, target_model: str, system_prompt: str, max_tokens: int = 300):
+    def _build_gemini_config(self, target_model: str, system_prompt: str, max_tokens: int = 120):
         cfg_kwargs = dict(
             system_instruction=system_prompt,
             temperature=0.2,
@@ -98,42 +98,20 @@ class AIService:
         return types.GenerateContentConfig(**cfg_kwargs)
 
     def __init__(self):
-        from src.config.env import settings
+        self._loaded_gemini_key: Optional[str] = "__UNINIT__"
+        self._loaded_mistral_key: Optional[str] = "__UNINIT__"
+        self._loaded_mistral_url: Optional[str] = None
+        self._loaded_xai_key: Optional[str] = "__UNINIT__"
+        self._loaded_xai_url: Optional[str] = None
+        self.gemini_client = None
+        self.mistral_client = None
+        self.xai_client = None
+        self.ollama_client = None
 
-        # 1. Google Gemini Primary Client
-        gemini_key = getattr(settings, "GEMINI_API_KEY", None)
-        self.gemini_client = genai.Client(api_key=gemini_key) if (genai and gemini_key) else None
-        if self.gemini_client:
-            logger.info("[AI SERVICE] Google Gemini client initialized successfully.")
-
-        # 2. Mistral Secondary Client
-        mistral_key = getattr(settings, "MISTRAL_API_KEY", None)
-        mistral_url = getattr(settings, "MISTRAL_BASE_URL", "https://api.mistral.ai/v1") or "https://api.mistral.ai/v1"
-        if mistral_key and OpenAI:
-            self.mistral_client = OpenAI(
-                api_key=mistral_key,
-                base_url=mistral_url,
-                timeout=5.0,
-                max_retries=1
-            )
-            logger.info("[AI SERVICE] Mistral LLM client initialized successfully.")
-        else:
-            self.mistral_client = None
-
-        # 3. xAI / Grok Client
-        xai_key = getattr(settings, "XAI_API_KEY", None)
-        xai_url = getattr(settings, "XAI_BASE_URL", "https://api.x.ai/v1") or "https://api.x.ai/v1"
-        if xai_key and OpenAI:
-            self.xai_client = OpenAI(
-                api_key=xai_key,
-                base_url=xai_url,
-                timeout=5.0,
-                max_retries=1
-            )
-        else:
-            self.xai_client = None
+        self.sync_clients_from_env()
 
         # 4. Local Ollama Client
+        from src.config.env import settings
         ollama_url = getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434/v1")
         if OpenAI:
             self.ollama_client = OpenAI(
@@ -142,8 +120,72 @@ class AIService:
                 max_retries=0,
                 timeout=1.0
             )
-        else:
-            self.ollama_client = None
+
+    def sync_clients_from_env(self) -> None:
+        """
+        Sync LLM SDK clients against the latest .env / environment API keys.
+        Rebuilds clients and clears model cooldowns whenever a key changes.
+        Never logs plaintext API keys.
+        """
+        from src.config.env import settings, get_dynamic_env_value, mask_secret_status
+
+        # 1. Google Gemini Primary Client
+        gemini_key = get_dynamic_env_value("GEMINI_API_KEY")
+        if gemini_key != self._loaded_gemini_key:
+            self._loaded_gemini_key = gemini_key
+            self._exhausted_gemini_models.clear()
+            self.gemini_client = genai.Client(api_key=gemini_key) if (genai and gemini_key) else None
+            if self.gemini_client:
+                logger.info(
+                    "[AI SERVICE] Google Gemini client initialized/updated (%s).",
+                    mask_secret_status(gemini_key),
+                )
+
+        # 2. Mistral Secondary Client
+        mistral_key = get_dynamic_env_value("MISTRAL_API_KEY")
+        mistral_url = getattr(settings, "MISTRAL_BASE_URL", "https://api.mistral.ai/v1") or "https://api.mistral.ai/v1"
+        if mistral_key != self._loaded_mistral_key or mistral_url != self._loaded_mistral_url:
+            self._loaded_mistral_key = mistral_key
+            self._loaded_mistral_url = mistral_url
+            if mistral_key and OpenAI:
+                self.mistral_client = OpenAI(
+                    api_key=mistral_key,
+                    base_url=mistral_url,
+                    timeout=5.0,
+                    max_retries=1
+                )
+                logger.info(
+                    "[AI SERVICE] Mistral LLM client initialized/updated (%s).",
+                    mask_secret_status(mistral_key),
+                )
+            else:
+                self.mistral_client = None
+
+        # 3. xAI / Grok Client
+        xai_key = get_dynamic_env_value("XAI_API_KEY")
+        xai_url = getattr(settings, "XAI_BASE_URL", "https://api.x.ai/v1") or "https://api.x.ai/v1"
+        if xai_key != self._loaded_xai_key or xai_url != self._loaded_xai_url:
+            self._loaded_xai_key = xai_key
+            self._loaded_xai_url = xai_url
+            if xai_key and OpenAI:
+                self.xai_client = OpenAI(
+                    api_key=xai_key,
+                    base_url=xai_url,
+                    timeout=5.0,
+                    max_retries=1
+                )
+                logger.info(
+                    "[AI SERVICE] xAI client initialized/updated (%s).",
+                    mask_secret_status(xai_key),
+                )
+            else:
+                self.xai_client = None
+
+    def reload_from_env(self, clear_cooldowns: bool = True) -> None:
+        """Reset transient model cooldowns on startup/reload and sync clients from latest .env."""
+        if clear_cooldowns:
+            self._exhausted_gemini_models.clear()
+        self.sync_clients_from_env()
 
     def _check_ollama_online(self) -> bool:
         if hasattr(self, "_ollama_online_status"):
@@ -166,8 +208,9 @@ class AIService:
         return self._ollama_online_status
 
     def _get_provider(self) -> str:
-        from src.config.env import settings
-        provider = getattr(settings, "LLM_PROVIDER", "gemini").lower().strip()
+        from src.config.env import get_dynamic_env_value
+        self.sync_clients_from_env()
+        provider = (get_dynamic_env_value("LLM_PROVIDER", "gemini") or "gemini").lower().strip()
         if provider == "xai" and getattr(self, "xai_client", None):
             return "xai"
         if provider == "gemini" and self.gemini_client:
@@ -191,9 +234,12 @@ class AIService:
         call_direction: str = "INBOUND",
         conversation_language: str = "en",
         business_type: str = "GENERAL",
-        booking_type: str = "BUSINESS_CONSULTATION"
+        booking_type: str = "BUSINESS_CONSULTATION",
+        organization_location: Optional[str] = None,
     ) -> str:
         org_title = organization_name or "the organization"
+        loc_clause = f" in {organization_location}" if organization_location else ""
+        loc_context_line = f"Organization Location: {organization_location}\n" if organization_location else ""
 
         emotion_lower = (emotion or "neutral").lower()
         if "angry" in emotion_lower or "frustrat" in emotion_lower:
@@ -213,8 +259,9 @@ class AIService:
             "1. BUSINESS INQUIRIES & FACTUAL RECORDS: When answering questions about the organization, services, staff, timings, fees, policies, or locations, rely strictly on [RAG CONTEXT]. If a specific business detail is not found in [RAG CONTEXT], politely state: 'I apologize, but that specific information is not available in our active records. How else may I assist you?'\n"
             "   - CALLER INTRODUCTIONS & CONTACT DETAILS: When the caller introduces themselves (e.g. 'My name is...', 'I am...', 'This is...'), or shares their email, phone number, or purpose, acknowledge their name warmly (e.g. 'Nice to meet you, [Name]!'). NEVER treat a caller's personal name, email, or phone number as missing business information in RAG records.\n"
             "   - CALLER IDENTITY & CALL DIRECTION QUESTIONS:\n"
-            "     * INBOUND CALLS: You are answering an incoming call from a customer. If the caller asks 'You\'re calling from?', 'Where are you calling from?', 'Who is calling?', 'You\'ve reached where?', or 'Which hospital is this?', reply naturally: 'You\'ve reached " + org_title + ". How may I help you?'. NEVER say 'I\'m calling from " + org_title + "' or 'This is " + org_title + " calling' during an inbound call.\n"
-            "     * OUTBOUND CALLS: You placed an outbound call to the customer. Maintain outbound introduction behavior.\n"
+            "     * INBOUND CALLS: You are answering an incoming call from a customer. If the caller asks 'You\\'re calling from?', 'Where are you calling from?', 'Who is calling?', 'You\\'ve reached where?', or 'Which hospital is this?', reply directly in one short sentence: 'You\\'ve reached " + org_title + loc_clause + ". How can I help you?'. NEVER say 'I\\'m calling from " + org_title + "' or 'This is " + org_title + " calling' during an inbound call.\n"
+            "     * OUTBOUND CALLS: You placed an outbound call to the customer. If asked 'Where are you calling from?', reply directly in one short sentence: 'I\\'m calling from " + org_title + loc_clause + ". How can I help you?'.\n"
+            "     * " + (loc_context_line.strip() if loc_context_line else f"Organization Name: {org_title}") + "\n"
             "     * When the caller asks 'Who is this?', 'Who are you?', 'Which organization?', 'What do you do?', or 'What services do you provide?', introduce yourself clearly as the AI receptionist for " + org_title + " and state the specific services or role from [RAG CONTEXT]. NEVER say 'I am the virtual assistant handling scheduling for our team here' or generic unbranded text.\n"
             "2. GENERAL KNOWLEDGE & TRIVIA: For general knowledge, science, physics, history, geography, or trivia questions unrelated to the business (such as 'speed of light', 'capital of France'), answer directly and concisely using general knowledge.\n"
             "3. CASUAL CONVERSATION & GREETINGS: For greetings, status updates, or casual conversational remarks (e.g. 'how are you', 'sounds good', 'thanks'), respond naturally, warmly, and helpfully as an AI receptionist.\n"
@@ -283,7 +330,7 @@ class AIService:
                     f"- Even if the customer speaks English words, transcribes in English script, or asks questions containing English product/brand names, you MUST continue responding in {lang_name}.\n"
                     f"- Do NOT switch to English unless the customer explicitly requests another language (e.g. 'speak in English').\n"
                     f"- Preserve necessary product names, brand names (e.g. 'Aminoid AI', 'Galaxy Chat', 'ERP', 'Survey Platform'), proper nouns, doctor names, email addresses, and phone numbers in their original form without translating or corrupting them.\n"
-                    f"- Maintain a polite, natural, and concise receptionist dialogue in {lang_name} (1 to 3 spoken sentences).\n"
+                    f"- Maintain a polite, natural, and concise receptionist dialogue in {lang_name} (1 to 2 short spoken sentences, 15 to 30 words max).\n"
                     f"===================================================================\n\n"
                 )
 
@@ -363,7 +410,8 @@ class AIService:
             "7. HANDLING UNCLEAR VOICE INPUT:\n"
             "   - If speech input is uncertain or confidence is low, DO NOT GUESS. Ask a single direct clarification question.\n\n"
             "8. RESPONSE LATENCY & CONCISENESS:\n"
-            "   - Respond quickly with short, natural spoken plain text (1 to 3 sentences).\n"
+            "   - Keep every voice reply concise: 1 to 2 short spoken sentences (around 15 to 30 words max per turn).\n"
+            "   - Avoid multi-sentence explanations or tacked-on filler questions unless needed to collect a missing booking field.\n"
             "   - Do NOT repeat the caller's entire sentence back to them unless explicit confirmation is needed.\n"
             "   - For multi-step tasks, ask ONLY for the single next missing piece of information.\n\n"
             "9. REPETITION PREVENTION & STATE SURVIVAL:\n"
@@ -376,10 +424,10 @@ class AIService:
             "   - DO NOT TREAT ORDINARY CONVERSATIONAL WORDS OR PHRASES AS USER NAMES.\n\n"
             "11. VOICE RESPONSE FORMATTING & NATURAL CONVERSATIONAL SPEECH:\n"
             "   - SPOKEN CONTINUOUS HUMAN DIALOGUE: Speak naturally as a friendly, helpful human receptionist on a phone call. Keep speech flowing smoothly.\n"
-            "   - CONCISE (1 TO 3 SENTENCES): Never produce long documentation dumps or monologues. Give a concise conversational response of 1 to 3 spoken sentences.\n"
-            "   - ZERO MARKDOWN, HEADINGS, OR BULLETS: ABSOLUTELY NO asterisks (**bold**), NO bullet points, NO numbered lists, NO dashes (-), NO colons (:), NO section headings. If information is a list in RAG, convert it into smooth spoken sentences (e.g. 'We offer haircuts, coloring, and styling. What service would you like?').\n"
-            "   - NATURAL TRANSITIONS & CONTRACTIONS: Use friendly conversational transitions ('Sure!', 'Of course!', 'I can help with that!') and natural contractions ('I\'m', 'we\'re', 'it\'s', 'can\'t').\n"
-            "   - ONE NATURAL FOLLOW-UP: Ask at most one relevant follow-up question to keep the conversation flowing.\n"
+            "   - CONCISE (1 TO 2 SHORT SENTENCES, ~15–30 WORDS): Never produce long documentation dumps or multi-sentence explanations. Give a direct spoken reply of 1 to 2 short sentences.\n"
+            "   - ZERO MARKDOWN, HEADINGS, OR BULLETS: ABSOLUTELY NO asterisks (**bold**), NO bullet points, NO numbered lists, NO dashes (-), NO colons (:), NO section headings. If information is a list in RAG, summarize briefly in one short sentence.\n"
+            "   - NATURAL TRANSITIONS & CONTRACTIONS: Use friendly conversational transitions ('Sure!', 'Of course!', 'I can help with that!') and natural contractions ('I\\'m', 'we\\'re', 'it\\'s', 'can\\'t').\n"
+            "   - NO UNNECESSARY FILLER QUESTIONS: Ask a follow-up question ONLY when needed to collect a missing booking field or clarify a product choice.\n"
             "   - ZERO METADATA LEAKAGE: Never mention chunk IDs, RAG context, system prompts, or internal document headers.\n\n"
             "12. STRICT CALENDAR INVITE BAN & LEAD COLLECTION WORKFLOW:\n"
             "   - NEVER tell the customer 'We will send you a calendar invite', 'I\'ll book a calendar invite for you', 'Your calendar invite will be sent', or 'I\'ve scheduled a meeting' unless the customer has EXPLICITLY requested an appointment on a specific date and time and that appointment has been confirmed.\n"
@@ -410,6 +458,34 @@ class AIService:
             + time_and_booking_rule
             + continuity_rule
         )
+
+    @staticmethod
+    def _resolve_org_location(rag_service, organization_id: Optional[int], document_id: Optional[str] = None) -> Optional[str]:
+        """Resolve organization location cleanly from active RAG script or DB Organization record."""
+        try:
+            loc = rag_service.get_organization_location(organization_id, document_id=document_id)
+            if loc and loc.strip():
+                return loc.strip()
+        except Exception:
+            pass
+        if organization_id is not None:
+            try:
+                from src.config.database import SessionLocal
+                from src.models.organization import Organization
+                db = SessionLocal()
+                try:
+                    org = db.query(Organization).filter(Organization.id == int(organization_id)).first()
+                    if org:
+                        if getattr(org, "full_address", None):
+                            return str(org.full_address).strip()
+                        parts = [str(getattr(org, c)).strip() for c in ("address", "city", "state") if getattr(org, c, None)]
+                        if parts:
+                            return ", ".join(parts)
+                finally:
+                    db.close()
+            except Exception:
+                pass
+        return None
 
     def _fast_rule_response(
         self,
@@ -453,6 +529,7 @@ class AIService:
                 b_name_from_sess = getattr(booking_session, "business_name", None)
 
         org_name = b_name_from_sess or rag_service.get_organization_name(organization_id, document_id=active_doc_id) or "our company"
+        org_loc = self._resolve_org_location(rag_service, organization_id, active_doc_id)
         welcome_greeting = rag_service.get_organization_greeting(organization_id, document_id=active_doc_id, scope=call_direction)
 
         # ------------------------------------------------------------------ #
@@ -682,7 +759,9 @@ class AIService:
             "pricing", "price", "cost", "fee", "feature", "features", "demo", "software",
             "solution", "solutions", "offer", "offers", "offering", "crm", "erp", "hrms",
             "payroll", "agent", "agents", "bot", "bots", "hospital", "doctor", "clinic",
-            "treatment", "book", "booking", "schedule", "appointment"
+            "treatment", "book", "booking", "schedule", "appointment",
+            "recommend", "recommendation", "recommendations", "suggest", "suggestion",
+            "suggestions", "suitable", "email", "mail", "gmail", "yahoo", "outlook"
         }
         words_in_text = set(txt_clean.split())
         reassurance_phrases = [
@@ -773,7 +852,9 @@ class AIService:
                 pass
 
         if not curr_topic and session_history:
-            for h in reversed(session_history):
+            # Scan only recent user turns (last 3) so stale topics from much earlier turns are not resurrected
+            user_turns_recent = [h for h in session_history if h.get("role") in ("user", "human")][-3:]
+            for h in reversed(user_turns_recent):
                 t_msg = h.get("text", "").lower()
                 if any(w in t_msg for w in ["ai voice agent", "voice agent", "call center"]):
                     curr_topic = "AI Voice Agent"
@@ -800,6 +881,15 @@ class AIService:
                     curr_topic = "demo"
                     break
 
+        # If caller recently shifted to a product recommendation, booking, or email step,
+        # never let an older product name (e.g. Galaxy Chat) hijack a later "Hello?" check.
+        if curr_topic and session_history and not is_recall_query:
+            last_user_msgs = [h.get("text", "").lower() for h in session_history if h.get("role") in ("user", "human")][-2:]
+            for lm in last_user_msgs:
+                if any(w in lm for w in ["recommend", "suggest", "email", "mail", "@", "gmail"]):
+                    curr_topic = None
+                    break
+
         # Test 7: Silence / incomplete utterance handling without topic switching
         is_incomplete_utterance = (
             txt_clean in ("this", "these", "it", "so", "well", "um", "uh")
@@ -816,6 +906,36 @@ class AIService:
             (booking_session and hasattr(booking_session, "is_active") and booking_session.is_active())
             or (isinstance(booking_session, dict) and booking_session.get("state") not in (None, "IDLE", "COMPLETED"))
         )
+
+        # Empty / stray 1-char noise outside valid digits/confirmations must never trigger topic guesses
+        if len(txt_clean) <= 1 and txt_clean not in {"y", "n"}:
+            return None
+
+        # Opening greeting echo / early greeting+thanks right after welcome greeting
+        user_turns_count = sum(1 for h in (session_history or []) if h.get("role") in ("user", "human"))
+        is_greeting_echo_with_thanks = (
+            user_turns_count <= 1
+            and not has_active_context
+            and (
+                any(p in txt_clean for p in ["thank you for calling", "thanks for calling", "thank for calling"])
+                or (
+                    any(g in txt_clean for g in ["good morning", "good afternoon", "good evening", "hello", "hi"])
+                    and any(t in txt_clean for t in ["thank you", "thanks", "thank u"])
+                )
+            )
+            and not any(w in txt_clean.split() for w in question_or_entity_words)
+        )
+        if is_greeting_echo_with_thanks:
+            logger.info(f"[FAST_PATH_CONTEXT] intent=greeting_echo_welcome bypassed=true reason=opening_greeting_guard")
+            if curr_lang == "ta":
+                return f"வணக்கம்! {org_name}-க்கு வரவேற்கிறோம். நான் உங்களுக்கு எப்படி help பண்ணலாம்?"
+            if "good morning" in txt_clean:
+                return f"Good morning! Welcome to {org_name}. How can I help you today?"
+            if "good afternoon" in txt_clean:
+                return f"Good afternoon! Welcome to {org_name}. How can I help you today?"
+            if "good evening" in txt_clean:
+                return f"Good evening! Welcome to {org_name}. How can I help you today?"
+            return f"Welcome to {org_name}! How can I help you today?"
 
         # ── Case 1: Initial Opening Greeting (call start, not already greeted) ──
         if is_pure_greeting and not already_greeted:
@@ -929,6 +1049,13 @@ class AIService:
             else:
                 return "Yes, I can hear you clearly. Please let me know how I can help whenever you're ready."
 
+        if origin_match:
+            logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'origin_inquiry'} bypassed=true reason=company_location_answer")
+            loc_suffix = f" in {org_loc}" if org_loc else ""
+            if effective_direction == "OUTBOUND":
+                return f"I'm calling from {org_name}{loc_suffix}. How can I help you?"
+            return f"You've reached {org_name}{loc_suffix}. How can I help you?"
+
         if help_inquiry_match:
             target_org = org_name or rag_service.get_organization_name(organization_id)
             if not target_org or target_org.strip().lower() in ("default organization", "unknown", "none"):
@@ -944,11 +1071,17 @@ class AIService:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'pleasantry'} bypassed=true reason=casual_pleasantry")
             return "I am doing great, thank you! How may I assist you today?"
 
-        if any(w in txt for w in ["bye", "goodbye", "see you", "have a good day", "exit"]) or intent == "goodbye":
+        _has_actionable_request = any(
+            w in txt_clean.split() for w in [
+                "appointment", "appointments", "id", "book", "booking", "schedule",
+                "what", "when", "where", "who", "which", "how", "give", "share", "details"
+            ]
+        )
+        if not _has_actionable_request and (any(w in txt for w in ["bye", "goodbye", "see you", "have a good day", "exit"]) or intent == "goodbye"):
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'goodbye'} bypassed=true reason=polite_closure")
             return f"Thank you for contacting {org_name or 'us'}. Have a wonderful day!"
 
-        if any(p in txt_clean for p in ["thank you", "thanks", "thank u", "appreciated", "that is all", "that's all", "that will be all"]) or intent in ("thanks", "gratitude"):
+        if not _has_actionable_request and (any(p in txt_clean for p in ["thank you", "thanks", "thank u", "appreciated", "that is all", "that's all", "that will be all"]) or intent in ("thanks", "gratitude")):
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'thanks'} bypassed=true reason=polite_closure")
             return "You are very welcome! Please let me know if you need any other assistance."
 
@@ -1036,12 +1169,13 @@ class AIService:
         active_doc_id = (conversation_state.get("active_doc_id") if conversation_state else None) or rag_service._resolve_active_document_id(organization_id, scope=call_direction)
         is_rag_active = bool(active_doc_id)
         org_name = (conversation_state.get("business_name") if conversation_state else None) or rag_service.get_organization_name(organization_id, document_id=active_doc_id)
+        org_loc = self._resolve_org_location(rag_service, organization_id, active_doc_id)
         business_type = (conversation_state.get("business_type") if conversation_state else None) or "GENERAL"
         booking_type = (conversation_state.get("booking_type") if conversation_state else None) or "BUSINESS_CONSULTATION"
         system_prompt = self._get_system_instruction(
             organization_name=org_name, is_ongoing=is_ongoing, is_rag_active=is_rag_active,
             emotion=emotion, call_direction=call_direction, conversation_language=conversation_language,
-            business_type=business_type, booking_type=booking_type
+            business_type=business_type, booking_type=booking_type, organization_location=org_loc
         )
 
         if outbound_script:
@@ -1069,7 +1203,7 @@ class AIService:
         formatted_history = ""
         if session_history and len(session_history) > 0:
             history_lines = []
-            for h in session_history[-20:]:  # Last 3 turns is enough context
+            for h in session_history[-8:]:  # Last 8 turns keeps prompt compact and fast
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
                 history_lines.append(f"{role_label}: {h.get('text', '')}")
             formatted_history = "\n".join(history_lines)
@@ -1119,7 +1253,7 @@ class AIService:
                 messages = [{"role": "system", "content": system_prompt}]
 
                 if session_history:
-                    for h in session_history[-20:]:
+                    for h in session_history[-8:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
 
@@ -1142,7 +1276,7 @@ class AIService:
 
             contents = []
             if session_history and not (len(session_history) <= 1 and intent == "greeting"):
-                for h in session_history[-20:]:
+                for h in session_history[-8:]:
                     role = "model" if h.get("role") in ("model", "assistant") else "user"
                     contents.append(types.Content(role=role, parts=[types.Part.from_text(text=h.get("text", ""))]))
  
@@ -1150,7 +1284,7 @@ class AIService:
 
             for target_model in gemini_models:
                 try:
-                    config = self._build_gemini_config(target_model, system_prompt, max_tokens=300)
+                    config = self._build_gemini_config(target_model, system_prompt, max_tokens=120)
                     response = self.gemini_client.models.generate_content(
                         model=target_model,
                         contents=contents,
@@ -1170,7 +1304,7 @@ class AIService:
                 messages = [{"role": "system", "content": system_prompt}]
 
                 if session_history:
-                    for h in session_history[-20:]:
+                    for h in session_history[-8:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
 
@@ -1180,7 +1314,7 @@ class AIService:
                     model=mistral_model,
                     messages=messages,
                     temperature=0.1,
-                    max_tokens=250
+                    max_tokens=120
                 )
                 ans = response.choices[0].message.content
                 if ans and ans.strip():
@@ -1199,7 +1333,7 @@ class AIService:
                         {"role": "user", "content": user_content}
                     ],
                     temperature=0.2,
-                    max_tokens=300
+                    max_tokens=120
                 )
                 ans = response.choices[0].message.content
                 if ans and ans.strip():
@@ -1532,7 +1666,7 @@ class AIService:
         if context:
             clean_context = re.sub(r'\[Source:.*?\]', '', context)
             clean_context = re.sub(r'\r\n|\r', '\n', clean_context)
-            clean_context = re.sub(r'\n{3,}', '\n\n', clean_context).strip()[:5000]
+            clean_context = re.sub(r'\n{3,}', '\n\n', clean_context).strip()[:2500]
 
         fast_resp = self._fast_rule_response(
             text, intent, organization_id=organization_id, is_ongoing=is_ongoing,
@@ -1548,12 +1682,13 @@ class AIService:
         active_doc_id = (conversation_state.get("active_doc_id") if conversation_state else None) or rag_service._resolve_active_document_id(organization_id, scope=call_direction)
         is_rag_active = bool(active_doc_id)
         org_name = (conversation_state.get("business_name") if conversation_state else None) or rag_service.get_organization_name(organization_id, document_id=active_doc_id)
+        org_loc = self._resolve_org_location(rag_service, organization_id, active_doc_id)
         business_type = (conversation_state.get("business_type") if conversation_state else None) or "GENERAL"
         booking_type = (conversation_state.get("booking_type") if conversation_state else None) or "BUSINESS_CONSULTATION"
         system_prompt = self._get_system_instruction(
             organization_name=org_name, is_ongoing=is_ongoing, is_rag_active=is_rag_active,
             emotion=emotion, call_direction=call_direction, conversation_language=conversation_language,
-            business_type=business_type, booking_type=booking_type
+            business_type=business_type, booking_type=booking_type, organization_location=org_loc
         )
 
         if outbound_script:
@@ -1571,7 +1706,7 @@ class AIService:
             # Exclude current user query from prior history if it was already appended
             prior_history = session_history[:-1] if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text) else session_history
             history_lines = []
-            for h in prior_history[-20:]:
+            for h in prior_history[-8:]:
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
                 history_lines.append(f"{role_label}: {h.get('text', '')}")
             formatted_history = "\n".join(history_lines)
@@ -1620,7 +1755,7 @@ class AIService:
                 xai_model = getattr(settings, "XAI_MODEL", "grok-beta") or "grok-beta"
                 messages = [{"role": "system", "content": system_prompt}]
                 if prior_history:
-                    for h in prior_history[-20:]:
+                    for h in prior_history[-8:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
                 messages.append({"role": "user", "content": user_content})
@@ -1629,7 +1764,7 @@ class AIService:
                         model=xai_model,
                         messages=messages,
                         temperature=0.2,
-                        max_tokens=200,
+                        max_tokens=120,
                         stream=True
                     )
                     token_count = 0
@@ -1651,7 +1786,7 @@ class AIService:
 
                 contents = []
                 if prior_history and not (len(prior_history) <= 1 and intent == "greeting"):
-                    for h in prior_history[-20:]:
+                    for h in prior_history[-8:]:
                         role = "model" if h.get("role") in ("model", "assistant") else "user"
                         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=h.get("text", ""))]))
 
@@ -1661,7 +1796,7 @@ class AIService:
                     if yielded_any_tokens:
                         return
                     try:
-                        config = self._build_gemini_config(target_model, system_prompt, max_tokens=300)
+                        config = self._build_gemini_config(target_model, system_prompt, max_tokens=120)
                         response_stream = self.gemini_client.models.generate_content_stream(
                             model=target_model,
                             contents=contents,
@@ -1691,7 +1826,7 @@ class AIService:
                 mistral_model = getattr(settings, "MISTRAL_MODEL", "mistral-tiny")
                 messages = [{"role": "system", "content": system_prompt}]
                 if session_history:
-                    for h in session_history[-20:]:
+                    for h in session_history[-8:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
                 messages.append({"role": "user", "content": user_content})
@@ -1701,7 +1836,7 @@ class AIService:
                         model=mistral_model,
                         messages=messages,
                         temperature=0.1,
-                        max_tokens=200,
+                        max_tokens=120,
                         stream=True
                     )
                     token_count = 0

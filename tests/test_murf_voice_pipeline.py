@@ -11,18 +11,18 @@ from src.services.sip_call_handler import convert_tts_to_pcmu_and_pcm16
 def test_murf_voice_normalization_and_json():
     # 1. JSON parsing and alias normalization
     raw_json = '{"voiceId":"Anisha","model":"Falcon"}'
-    v1, m1 = parse_voice_and_model(raw_json, "GEN2")
+    v1, m1 = parse_voice_and_model(raw_json, "Falcon")
     assert v1 == "en-IN-isha"
-    assert m1 == "GEN2"
+    assert m1 == "GEN3"
 
     # 2. Friendly alias normalization
     v2, m2 = parse_voice_and_model("Priya", "Falcon")
     assert v2 == "en-IN-priya"
-    assert m2 == "GEN2"
+    assert m2 == "GEN3"
 
     v3, m3 = parse_voice_and_model("Natalie", "default")
     assert v3 == "en-US-natalie"
-    assert m3 == "GEN2"
+    assert m3 == "GEN3"
 
 
 def test_murf_live_synthesis_and_telephony_conversion():

@@ -1,6 +1,6 @@
 import os
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(override=True)
 
 os.environ["ANONYMIZED_TELEMETRY"] = "False"
 
@@ -29,6 +29,20 @@ async def lifespan(app: FastAPI):
         return
 
     logger.info("Initializing database and local open-source AI models...")
+    try:
+        from src.config.env import reload_env_settings, mask_secret_status
+        refreshed = reload_env_settings(force=True)
+        logger.info(
+            "[STARTUP_ENV] Loaded .env keys: MURF=%s, GEMINI=%s, DEEPGRAM=%s, MISTRAL=%s, XAI=%s, SARVAM=%s",
+            mask_secret_status(os.getenv("MURF_API_KEY") or refreshed.MURF_API_KEY),
+            mask_secret_status(os.getenv("GEMINI_API_KEY") or refreshed.GEMINI_API_KEY),
+            mask_secret_status(os.getenv("DEEPGRAM_API_KEY") or refreshed.DEEPGRAM_API_KEY),
+            mask_secret_status(os.getenv("MISTRAL_API_KEY") or refreshed.MISTRAL_API_KEY),
+            mask_secret_status(os.getenv("XAI_API_KEY") or refreshed.XAI_API_KEY),
+            mask_secret_status(os.getenv("SARVAM_API_KEY") or refreshed.SARVAM_API_KEY),
+        )
+    except Exception as exc:
+        logger.warning(f"[STARTUP_ENV] Env reload warning: {exc}")
     init_db()
     
     # Pre-initialize local models gracefully in background
@@ -36,6 +50,8 @@ async def lifespan(app: FastAPI):
         stt_service.initialize_model()
         nlp_service.initialize_model()
         tts_service.initialize_model()
+        from src.services.ai_service import ai_service
+        ai_service.reload_from_env()
         from src.services.chroma_vector_store import chroma_vector_store
         _ = chroma_vector_store.embedding_engine._get_model()
     except Exception as exc:

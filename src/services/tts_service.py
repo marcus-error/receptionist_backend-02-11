@@ -7,13 +7,14 @@ No external third-party API dependencies.
 """
 
 import asyncio
+from dataclasses import dataclass
 import io
 import logging
 import os
 import struct
 import tempfile
 import time
-from typing import Generator, List, Optional
+from typing import Any, Dict, Generator, List, Optional
 
 from src.utils.text_sanitizer import clean_markdown_for_voice
 
@@ -22,17 +23,36 @@ logger = logging.getLogger(__name__)
 _tts_engine = None
 
 
+@dataclass
+class TTSResult:
+    audio_bytes: bytes
+    requested_provider: str
+    actual_provider: str
+    model: str
+    voice_id: str
+    language: str
+    api_status: str
+    latency_ms: float
+    fallback_used: bool = False
+    fallback_reason: str = ""
+
+
 class TTSService:
     _murf_disabled_until = 0.0
     _murf_consecutive_failures = 0
 
     def __init__(self):
         self.provider = "local"
+        self.last_result: Optional[TTSResult] = None
 
     def _synthesize_gtts(self, clean_text: str, target_gtts_lang: str, cache_key: Optional[str] = None) -> bytes:
         try:
             from gtts import gTTS
             from src.services.cache_service import cache_service
+            if cache_key:
+                cached = cache_service.get(cache_key)
+                if cached:
+                    return cached
             tts = gTTS(text=clean_text, lang=target_gtts_lang, slow=False)
             fp = io.BytesIO()
             tts.write_to_fp(fp)
@@ -47,17 +67,28 @@ class TTSService:
         return b""
 
     def initialize_model(self):
-        """Initialize and verify local TTS engine."""
+        """Initialize and verify TTS engine cleanly from latest env configuration."""
         global _tts_engine
-        from src.config.env import settings
+        from src.config.env import get_dynamic_env_value, mask_secret_status
 
-        self.provider = getattr(settings, "TTS_PROVIDER", "local").lower().strip()
+        # Always start with a clean circuit-breaker state on startup / reload
+        TTSService._murf_disabled_until = 0.0
+        TTSService._murf_consecutive_failures = 0
+
+        self.provider = (get_dynamic_env_value("TTS_PROVIDER", "local") or "local").lower().strip()
         logger.info(f"Local TTS Service initialized with provider '{self.provider}'")
 
         if self.provider == "murf":
             try:
                 from src.services.murf_tts import murf_tts
-                logger.info("[TTS] Verifying Murf TTS provider status at startup...")
+                murf_key, murf_voice, murf_model = murf_tts.get_credentials()
+                logger.info(
+                    "[TTS] Verifying Murf TTS provider status at startup "
+                    "(key=%s, voice=%s, modelVersion=%s)...",
+                    mask_secret_status(murf_key),
+                    murf_voice,
+                    murf_model,
+                )
                 test_audio = murf_tts.synthesize("Hello", format="MP3")
                 if test_audio and len(test_audio) > 50:
                     TTSService._murf_disabled_until = 0.0
@@ -144,114 +175,328 @@ class TTSService:
             return "kn"
         return "en"
 
+    @staticmethod
+    def _log_tts_diagnostics(result: TTSResult) -> None:
+        """Log complete structured TTS synthesis telemetry without exposing any secrets."""
+        logger.info(
+            "[TTS_DIAGNOSTICS] requested_provider=%s actual_provider=%s model=%s voice_id=%s "
+            "language=%s api_response_status=%s synthesis_latency_ms=%.1f audio_byte_count=%d fallback_reason=%s",
+            result.requested_provider,
+            result.actual_provider,
+            result.model or "none",
+            result.voice_id or "none",
+            result.language,
+            result.api_status,
+            result.latency_ms,
+            len(result.audio_bytes or b""),
+            result.fallback_reason or "none",
+        )
+
+    def _maybe_fallback(
+        self,
+        *,
+        clean_text: str,
+        target_lang: str,
+        requested_provider: str,
+        requested_voice: str,
+        requested_model: str,
+        api_status: str,
+        reason: str,
+        t_start: float,
+    ) -> TTSResult:
+        """Only switch to fallback TTS when TTS_FALLBACK_ENABLED=true; never silently switch."""
+        from src.config.env import get_dynamic_bool_value, get_dynamic_env_value
+
+        fallback_enabled = get_dynamic_bool_value("TTS_FALLBACK_ENABLED", False)
+        fallback_provider = (get_dynamic_env_value("TTS_FALLBACK_PROVIDER", "gtts") or "gtts").lower().strip()
+
+        if not fallback_enabled:
+            res = TTSResult(
+                audio_bytes=b"",
+                requested_provider=requested_provider,
+                actual_provider="none",
+                model=requested_model,
+                voice_id=requested_voice,
+                language=target_lang,
+                api_status=api_status,
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_used=False,
+                fallback_reason=reason,
+            )
+            logger.error(
+                "[TTS_FAILURE_NO_FALLBACK] requested_provider=%s actual_provider=none status=%s "
+                "reason=%s fallback_enabled=false",
+                requested_provider, api_status, reason,
+            )
+            self._log_tts_diagnostics(res)
+            return res
+
+        logger.warning(
+            "[TTS_VOICE_FALLBACK] requested_provider=%s fallback_provider=%s reason=%s",
+            requested_provider, fallback_provider, reason,
+        )
+        fb_cache_key = f"tts_speech_{fallback_provider}_{target_lang}_{hash(clean_text)}"
+        fb_audio = self._synthesize_gtts(clean_text, target_lang, fb_cache_key) if fallback_provider == "gtts" else b""
+        actual_prov = fallback_provider if (fb_audio and len(fb_audio) > 50) else "none"
+        res = TTSResult(
+            audio_bytes=fb_audio or b"",
+            requested_provider=requested_provider,
+            actual_provider=actual_prov,
+            model="default" if actual_prov == "gtts" else requested_model,
+            voice_id=target_lang if actual_prov == "gtts" else requested_voice,
+            language=target_lang,
+            api_status=f"{api_status}->fallback_200" if actual_prov != "none" else f"{api_status}->fallback_failed",
+            latency_ms=(time.perf_counter() - t_start) * 1000.0,
+            fallback_used=True,
+            fallback_reason=reason,
+        )
+        self._log_tts_diagnostics(res)
+        return res
+
     def synthesize_speech(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> bytes:
+        """Synthesize text into MP3/WAV audio bytes using the explicitly configured provider."""
+        res = self.synthesize_speech_with_metadata(text, language=language, voice_id=voice_id)
+        return res.audio_bytes
+
+    def synthesize_speech_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> TTSResult:
         """
-        Synthesize text into MP3/WAV audio bytes using local open-source TTS.
-        Supports language-specific voice routing (Tamil, Hindi, Telugu, Malayalam, Kannada, English).
+        Synthesize text into MP3/WAV audio bytes and return full provider/diagnostic metadata.
+        Routes explicitly by language configuration without silently falling back to gTTS.
         """
+        t_start = time.perf_counter()
         clean_text = clean_markdown_for_voice(text or "").strip()
         if not clean_text:
-            return b""
-
-        if "PYTEST_CURRENT_TEST" in os.environ or os.getenv("APP_ENV") == "test":
-            return b"RIFFd\x06\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x40\x06\x00\x00" + (b"\x00\x10" * 800)
+            res = TTSResult(b"", "none", "none", "", "", language or "en", "empty_text", 0.0)
+            self.last_result = res
+            return res
 
         # Determine target language: prioritize explicitly supplied language parameter
         norm_lang = (language or "").lower().strip()
         if norm_lang in ("ta", "tanglish", "ta_mix"):
-            target_gtts_lang = "ta"
+            target_lang = "ta"
         elif norm_lang in ("hi", "hinglish"):
-            target_gtts_lang = "hi"
+            target_lang = "hi"
         elif norm_lang in ("te", "telugu"):
-            target_gtts_lang = "te"
+            target_lang = "te"
         elif norm_lang in ("kn", "kannada"):
-            target_gtts_lang = "kn"
+            target_lang = "kn"
         elif norm_lang in ("ml", "malayalam"):
-            target_gtts_lang = "ml"
+            target_lang = "ml"
         elif norm_lang in ("en", "english"):
-            target_gtts_lang = "en"
+            target_lang = "en"
         else:
-            target_gtts_lang = self.detect_language(clean_text, fallback=language)
+            target_lang = self.detect_language(clean_text, fallback=language)
 
+        from src.config.env import settings, get_dynamic_env_value
         from src.services.cache_service import cache_service
+        from src.services.language_service import language_service
+        from src.services.murf_tts import murf_tts
+        from src.services.sarvam_service import sarvam_service
 
-        # Task 4 & 6: Explicit, verified routing for South Indian languages (Telugu, Malayalam, Kannada)
-        # Murf does NOT host native voices for these locales. NEVER route to ta-IN-iniya or Murf.
-        # Always route directly to native gTTS.
-        if target_gtts_lang in ("te", "ml", "kn"):
-            cache_key = f"tts_speech_gtts_{target_gtts_lang}_{hash(clean_text)}"
+        lang_voice_id, lang_model, lang_provider = language_service.get_tts_voice_and_model(target_lang)
+        requested_provider = (lang_provider or get_dynamic_env_value("TTS_PROVIDER", "murf") or "murf").lower().strip()
+        requested_voice = voice_id or lang_voice_id
+        requested_model = lang_model
+
+        if "PYTEST_CURRENT_TEST" in os.environ or os.getenv("APP_ENV") == "test":
+            mock_wav = b"RIFFd\x06\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x40\x06\x00\x00" + (b"\x00\x10" * 800)
+            res = TTSResult(
+                audio_bytes=mock_wav,
+                requested_provider=requested_provider,
+                actual_provider=requested_provider,
+                model=requested_model,
+                voice_id=requested_voice,
+                language=target_lang,
+                api_status="200_mock",
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
+            self.last_result = res
+            return res
+
+        # Explicit native gTTS for locales not hosted by Murf/Sarvam when configured as gtts
+        if requested_provider == "gtts" or target_lang in ("te", "ml", "kn"):
+            cache_key = f"tts_speech_gtts_{target_lang}_{hash(clean_text)}"
             cached_audio = cache_service.get(cache_key)
             if cached_audio:
-                return cached_audio
-            logger.info(f"[TTS_ROUTING] Language='{target_gtts_lang}' -> Explicit verified native gTTS provider.")
-            return self._synthesize_gtts(clean_text, target_gtts_lang, cache_key)
+                res = TTSResult(cached_audio, "gtts", "gtts", "default", target_lang, target_lang, "200_cache", (time.perf_counter() - t_start) * 1000.0)
+                self.last_result = res
+                self._log_tts_diagnostics(res)
+                return res
+            audio_res = self._synthesize_gtts(clean_text, target_lang, cache_key)
+            status = "200" if audio_res else "gtts_failed"
+            res = TTSResult(
+                audio_bytes=audio_res or b"",
+                requested_provider="gtts",
+                actual_provider="gtts" if audio_res else "none",
+                model="default",
+                voice_id=target_lang,
+                language=target_lang,
+                api_status=status,
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
+                fallback_reason="" if audio_res else "gtts_synthesis_empty",
+            )
+            self.last_result = res
+            self._log_tts_diagnostics(res)
+            return res
 
-        # 1. Primary: Murf AI / gTTS / ElevenLabs / Local
-        from src.config.env import settings
-        from src.services.murf_tts import murf_tts
-        tts_provider = getattr(settings, "TTS_PROVIDER", "murf").lower().strip()
-
-        # Resolve credentials & normalized voice/model based on target language
-        from src.services.language_service import language_service
-        lang_voice_id, lang_model, _ = language_service.get_tts_voice_and_model(target_gtts_lang)
-        selected_murf_voice = voice_id or lang_voice_id or "en-IN-isha"
-        murf_model = lang_model or "GEN2"
-
-        murf_voice = selected_murf_voice
-        effective_voice = murf_voice if tts_provider == "murf" else (voice_id or getattr(settings, "ELEVENLABS_VOICE_ID", "default"))
-
-        # Check in-memory cache for repeated conversational responses
-        cache_key = f"tts_speech_{tts_provider}_{target_gtts_lang}_{effective_voice}_{hash(clean_text)}"
+        cache_key = f"tts_speech_{requested_provider}_{target_lang}_{requested_voice}_{requested_model}_{hash(clean_text)}"
         cached_audio = cache_service.get(cache_key)
         if cached_audio:
-            return cached_audio
+            res = TTSResult(
+                audio_bytes=cached_audio,
+                requested_provider=requested_provider,
+                actual_provider=requested_provider,
+                model=requested_model,
+                voice_id=requested_voice,
+                language=target_lang,
+                api_status="200_cache",
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
+            )
+            self.last_result = res
+            self._log_tts_diagnostics(res)
+            return res
 
         # ------------------------------------------------------------------
-        # Provider: Murf AI (When TTS_PROVIDER=murf)
-        # Fast failover with circuit breaker to avoid repeated delays on quota issues
+        # Provider: Sarvam AI
         # ------------------------------------------------------------------
-        now = time.monotonic()
-        if tts_provider == "murf":
+        if requested_provider == "sarvam":
+            sarvam_res = sarvam_service.synthesize_tts_with_metadata(
+                text=clean_text,
+                language=target_lang,
+                voice_id=requested_voice,
+                model=requested_model,
+            )
+            s_audio = sarvam_res.get("audio_bytes") or b""
+            s_status = str(sarvam_res.get("api_status") or "unknown")
+            s_voice = str(sarvam_res.get("voice_id") or requested_voice)
+            s_model = str(sarvam_res.get("model") or requested_model)
+            s_err = str(sarvam_res.get("error") or "")
+
+            if s_audio and len(s_audio) > 50:
+                cache_service.set(cache_key, s_audio, ttl=3600)
+                res = TTSResult(
+                    audio_bytes=s_audio,
+                    requested_provider="sarvam",
+                    actual_provider="sarvam",
+                    model=s_model,
+                    voice_id=s_voice,
+                    language=target_lang,
+                    api_status=s_status,
+                    latency_ms=(time.perf_counter() - t_start) * 1000.0,
+                )
+                self.last_result = res
+                self._log_tts_diagnostics(res)
+                return res
+
+            res = self._maybe_fallback(
+                clean_text=clean_text,
+                target_lang=target_lang,
+                requested_provider="sarvam",
+                requested_voice=s_voice,
+                requested_model=s_model,
+                api_status=s_status,
+                reason=s_err or f"sarvam_failed_{s_status}",
+                t_start=t_start,
+            )
+            self.last_result = res
+            return res
+
+        # ------------------------------------------------------------------
+        # Provider: Murf AI
+        # ------------------------------------------------------------------
+        if requested_provider == "murf":
+            # Ensure .env API key updates reset any prior cooldown before checking circuit breaker
+            murf_tts.get_credentials()
+            now = time.monotonic()
             if TTSService._murf_disabled_until > now:
-                logger.info(f"[TTS Provider: Murf] Circuit breaker ACTIVE (HTTP 402/error cooldown). Using fast fallback TTS immediately.")
-                return self._synthesize_gtts(clean_text, target_gtts_lang, cache_key)
+                res = self._maybe_fallback(
+                    clean_text=clean_text,
+                    target_lang=target_lang,
+                    requested_provider="murf",
+                    requested_voice=requested_voice,
+                    requested_model=requested_model,
+                    api_status="circuit_breaker_open",
+                    reason="murf_circuit_breaker_active",
+                    t_start=t_start,
+                )
+                self.last_result = res
+                return res
 
             try:
-                murf_audio = murf_tts.synthesize(clean_text, voice_id=murf_voice, model=murf_model, language=target_gtts_lang, format="MP3")
+                murf_audio = murf_tts.synthesize(
+                    clean_text,
+                    voice_id=requested_voice,
+                    model=requested_model,
+                    language=target_lang,
+                    format="MP3",
+                )
+                meta = getattr(murf_tts, "last_synthesis_meta", {}) or {}
+                m_voice = str(meta.get("voice_id") or requested_voice)
+                m_model = str(meta.get("model") or requested_model)
+                m_status = str(meta.get("api_status") or ("200" if murf_audio else "empty_audio"))
+                m_err = str(meta.get("error") or "")
+
                 if murf_audio and len(murf_audio) > 50:
                     TTSService._murf_disabled_until = 0.0
                     TTSService._murf_consecutive_failures = 0
                     cache_service.set(cache_key, murf_audio, ttl=3600)
-                    return murf_audio
-                # Empty audio indicates failure
+                    res = TTSResult(
+                        audio_bytes=murf_audio,
+                        requested_provider="murf",
+                        actual_provider="murf",
+                        model=m_model,
+                        voice_id=m_voice,
+                        language=target_lang,
+                        api_status=m_status,
+                        latency_ms=(time.perf_counter() - t_start) * 1000.0,
+                    )
+                    self.last_result = res
+                    self._log_tts_diagnostics(res)
+                    return res
+
                 TTSService._murf_consecutive_failures += 1
                 if TTSService._murf_consecutive_failures >= 3:
                     TTSService._murf_disabled_until = time.monotonic() + 60.0
-                    logger.warning(f"[TTS_VOICE_FALLBACK] Murf synthesis failed {TTSService._murf_consecutive_failures} times consecutively. Tripping circuit breaker for 60s. Using fallback gTTS.")
-                else:
-                    logger.warning(f"[TTS_VOICE_FALLBACK] Murf synthesis returned empty audio (failure {TTSService._murf_consecutive_failures}/3). Using fallback gTTS for this turn.")
-                return self._synthesize_gtts(clean_text, target_gtts_lang, cache_key)
+                    logger.warning(
+                        "[TTS_MURF_CIRCUIT_OPEN] Murf synthesis failed %d consecutive times (%s). Tripping circuit breaker for 60s.",
+                        TTSService._murf_consecutive_failures, m_err or m_status,
+                    )
+                res = self._maybe_fallback(
+                    clean_text=clean_text,
+                    target_lang=target_lang,
+                    requested_provider="murf",
+                    requested_voice=m_voice,
+                    requested_model=m_model,
+                    api_status=m_status,
+                    reason=m_err or f"murf_empty_audio ({TTSService._murf_consecutive_failures}/3)",
+                    t_start=t_start,
+                )
+                self.last_result = res
+                return res
             except Exception as exc:
                 TTSService._murf_consecutive_failures += 1
                 if TTSService._murf_consecutive_failures >= 3:
                     TTSService._murf_disabled_until = time.monotonic() + 60.0
-                    logger.warning(f"[TTS_VOICE_FALLBACK] Murf exception {exc} ({TTSService._murf_consecutive_failures}/3). Tripping circuit breaker for 60s. Using fallback gTTS.")
-                else:
-                    logger.warning(f"[TTS_VOICE_FALLBACK] Murf exception {exc} ({TTSService._murf_consecutive_failures}/3). Using fallback gTTS for this turn.")
-                return self._synthesize_gtts(clean_text, target_gtts_lang, cache_key)
+                res = self._maybe_fallback(
+                    clean_text=clean_text,
+                    target_lang=target_lang,
+                    requested_provider="murf",
+                    requested_voice=requested_voice,
+                    requested_model=requested_model,
+                    api_status="exception",
+                    reason=f"murf_exception: {exc}",
+                    t_start=t_start,
+                )
+                self.last_result = res
+                return res
 
         # ------------------------------------------------------------------
-        # Provider: gTTS (ONLY if TTS_PROVIDER=gtts is explicitly configured)
+        # Provider: ElevenLabs
         # ------------------------------------------------------------------
-        if tts_provider == "gtts":
-            return self._synthesize_gtts(clean_text, target_gtts_lang, cache_key)
-
-        # ------------------------------------------------------------------
-        # Provider: ElevenLabs (ONLY if TTS_PROVIDER=elevenlabs is configured)
-        # ------------------------------------------------------------------
-        if tts_provider == "elevenlabs":
-            api_key = getattr(settings, "ELEVENLABS_API_KEY", None)
+        if requested_provider == "elevenlabs":
+            api_key = get_dynamic_env_value("ELEVENLABS_API_KEY")
             target_voice_id = voice_id or getattr(settings, "ELEVENLABS_VOICE_ID", "p9aflnsbBe1o0aDeQa97") or "p9aflnsbBe1o0aDeQa97"
+            el_model = getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_multilingual_v2") or "eleven_multilingual_v2"
             if api_key and api_key.strip():
                 try:
                     import urllib.request
@@ -264,7 +509,7 @@ class TTSService:
                     }
                     payload = json.dumps({
                         "text": clean_text,
-                        "model_id": getattr(settings, "ELEVENLABS_MODEL_ID", "eleven_multilingual_v2") or "eleven_multilingual_v2",
+                        "model_id": el_model,
                         "voice_settings": {
                             "stability": 0.5,
                             "similarity_boost": 0.75
@@ -275,15 +520,28 @@ class TTSService:
                         eleven_audio = resp.read()
                         if eleven_audio:
                             logger.info(f"[ELEVENLABS TTS SUCCESS] Voice ID '{target_voice_id}' generated {len(eleven_audio)} bytes.")
-                            return eleven_audio
+                            res = TTSResult(eleven_audio, "elevenlabs", "elevenlabs", el_model, target_voice_id, target_lang, "200", (time.perf_counter() - t_start) * 1000.0)
+                            self.last_result = res
+                            self._log_tts_diagnostics(res)
+                            return res
                 except Exception as exc:
-                    logger.error(f"[TTS Provider: ElevenLabs] Failed: {exc}")
-                    return b""
+                    res = self._maybe_fallback(
+                        clean_text=clean_text,
+                        target_lang=target_lang,
+                        requested_provider="elevenlabs",
+                        requested_voice=target_voice_id,
+                        requested_model=el_model,
+                        api_status="exception",
+                        reason=f"elevenlabs_failed: {exc}",
+                        t_start=t_start,
+                    )
+                    self.last_result = res
+                    return res
 
         # ------------------------------------------------------------------
         # Provider: Local / Offline (ONLY if explicitly configured)
         # ------------------------------------------------------------------
-        if tts_provider in ("local", "offline"):
+        if requested_provider in ("local", "offline"):
             co_initialized = False
             try:
                 import pyttsx3
@@ -305,10 +563,12 @@ class TTSService:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
                 if audio_bytes:
-                    return audio_bytes
+                    res = TTSResult(audio_bytes, "local", "local", "pyttsx3", "system", target_lang, "200", (time.perf_counter() - t_start) * 1000.0)
+                    self.last_result = res
+                    self._log_tts_diagnostics(res)
+                    return res
             except Exception as exc:
                 logger.error(f"[TTS Provider: Local] pyttsx3 failed: {exc}")
-                return b""
             finally:
                 if co_initialized:
                     try:
@@ -316,7 +576,20 @@ class TTSService:
                     except Exception:
                         pass
 
-        return b""
+        res = TTSResult(
+            audio_bytes=b"",
+            requested_provider=requested_provider,
+            actual_provider="none",
+            model=requested_model,
+            voice_id=requested_voice,
+            language=target_lang,
+            api_status="failed",
+            latency_ms=(time.perf_counter() - t_start) * 1000.0,
+            fallback_reason=f"provider_{requested_provider}_unavailable",
+        )
+        self.last_result = res
+        self._log_tts_diagnostics(res)
+        return res
 
 
     def synthesize_ulaw_8000(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> bytes:
@@ -326,10 +599,9 @@ class TTSService:
         if "PYTEST_CURRENT_TEST" in os.environ or os.getenv("APP_ENV") == "test":
             return b"\xff" * 800
 
-        from src.config.env import settings
+        from src.config.env import get_dynamic_env_value
         from src.services.murf_tts import murf_tts
-        tts_provider = getattr(settings, "TTS_PROVIDER", "murf").lower().strip()
-        murf_api_key = getattr(settings, "MURF_API_KEY", None)
+        tts_provider = (get_dynamic_env_value("TTS_PROVIDER", "murf") or "murf").lower().strip()
 
         if tts_provider == "murf":
             try:
@@ -360,30 +632,67 @@ class TTSService:
             # Fallback: simple byte chunking / raw ulaw encoding
             return self.pcm_to_ulaw(audio_bytes[:16000])
 
+    _MURF_ASYNC_TIMEOUT_S = 2.8
+
+    @staticmethod
+    def _normalize_gtts_lang(language: Optional[str]) -> str:
+        norm_lang = (language or "en").lower().strip()
+        if norm_lang in ("ta", "tanglish", "ta_mix", "tamil"):
+            return "ta"
+        if norm_lang in ("hi", "hinglish", "hindi"):
+            return "hi"
+        if norm_lang in ("te", "telugu"):
+            return "te"
+        if norm_lang in ("kn", "kannada"):
+            return "kn"
+        if norm_lang in ("ml", "malayalam"):
+            return "ml"
+        return "en"
+
     async def synthesize_speech_async(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> bytes:
-        """Asynchronously synthesize speech without blocking the event loop, with 7.0s timeout and immediate fallback."""
+        """Asynchronously synthesize speech without blocking the event loop, with strict provider/fallback telemetry."""
+        res = await self.synthesize_speech_async_with_metadata(text, language=language, voice_id=voice_id)
+        return res.audio_bytes
+
+    async def synthesize_speech_async_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> TTSResult:
+        """Asynchronously synthesize speech and return exact TTSResult metadata (requested vs actual provider)."""
+        clean_text = clean_markdown_for_voice(text or "").strip()
+        if not clean_text:
+            res = TTSResult(b"", "none", "none", "", "", language or "en", "empty_text", 0.0)
+            self.last_result = res
+            return res
+
         t_start = time.perf_counter()
+        from src.services.language_service import language_service
+        norm_lang = self._normalize_gtts_lang(language)
+        lang_voice_id, lang_model, lang_provider = language_service.get_tts_voice_and_model(norm_lang)
+
         try:
-            audio = await asyncio.wait_for(
-                asyncio.to_thread(self.synthesize_speech, text, language, voice_id),
-                timeout=7.0
+            res = await asyncio.wait_for(
+                asyncio.to_thread(self.synthesize_speech_with_metadata, clean_text, language, voice_id),
+                timeout=self._MURF_ASYNC_TIMEOUT_S
             )
-            murf_ms = (time.perf_counter() - t_start) * 1000.0
-            logger.info(f"[TTS_DIAGNOSTICS] provider=murf status=success latency_ms={murf_ms:.1f} audio_size={len(audio) if audio else 0}")
-            return audio
+            self.last_result = res
+            return res
         except asyncio.TimeoutError:
-            murf_ms = (time.perf_counter() - t_start) * 1000.0
-            TTSService._murf_consecutive_failures += 1
-            if TTSService._murf_consecutive_failures >= 3:
-                TTSService._murf_disabled_until = time.monotonic() + 60.0
-                logger.warning(f"[TTS_VOICE_FALLBACK] provider=murf status=timeout latency_ms={murf_ms:.1f} (failure {TTSService._murf_consecutive_failures}/3). Tripping circuit breaker (60s) -> invoking immediate gTTS fallback.")
-            else:
-                logger.warning(f"[TTS_VOICE_FALLBACK] provider=murf status=timeout latency_ms={murf_ms:.1f} (failure {TTSService._murf_consecutive_failures}/3) -> invoking immediate gTTS fallback for this turn.")
-            t_fb = time.perf_counter()
-            fb_audio = await asyncio.to_thread(self._synthesize_gtts, text, language or "en")
-            fb_ms = (time.perf_counter() - t_fb) * 1000.0
-            logger.info(f"[TTS_VOICE_FALLBACK] provider=gtts_fallback status=success latency_ms={fb_ms:.1f} audio_size={len(fb_audio) if fb_audio else 0}")
-            return fb_audio
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            if lang_provider == "murf":
+                TTSService._murf_consecutive_failures += 1
+                if TTSService._murf_consecutive_failures >= 3:
+                    TTSService._murf_disabled_until = time.monotonic() + 60.0
+            res = await asyncio.to_thread(
+                self._maybe_fallback,
+                clean_text=clean_text,
+                target_lang=norm_lang,
+                requested_provider=lang_provider,
+                requested_voice=voice_id or lang_voice_id,
+                requested_model=lang_model,
+                api_status="timeout",
+                reason=f"{lang_provider}_async_timeout_{elapsed_ms:.0f}ms",
+                t_start=t_start,
+            )
+            self.last_result = res
+            return res
 
     async def synthesize_ulaw_async(self, text: str, language: str = "en") -> bytes:
         """Asynchronously generate Twilio μ-law audio bytes."""

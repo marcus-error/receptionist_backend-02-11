@@ -55,7 +55,7 @@ def test_language_service_tts_voice_and_model():
 
     v_en, m_en, prov_en = language_service.get_tts_voice_and_model("en")
     assert v_en == "en-IN-isha"
-    assert m_en == "GEN2"
+    assert m_en == "GEN3"
     assert prov_en == "murf"
 
 

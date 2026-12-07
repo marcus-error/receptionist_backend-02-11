@@ -54,15 +54,17 @@ logger = logging.getLogger(__name__)
 # ─── VAD Parameters ──────────────────────────────────────────────────────────
 _FRAME_SIZE_BYTES      = 160   # 20ms @ 8kHz
 from src.config.env import settings
-_SILENCE_TIMEOUT_S       = float(getattr(settings, "CUSTOMER_SILENCE_END_MS", 450)) / 1000.0  # 450ms natural end-of-speech silence window
+_SILENCE_TIMEOUT_S       = float(getattr(settings, "CUSTOMER_SILENCE_END_MS", 380)) / 1000.0  # Fast natural end-of-speech silence window
+_COLLECTING_GRACE_S      = 0.70  # Grace window when collecting partial name/email/phone inputs so callers aren't cut off mid-field
 _MAX_UTTERANCE_S         = 6.0   # Maximum single utterance cap (6.0s)
 _MIN_UTTERANCE_S         = 0.25  # Ignore blips <250ms
 _POST_AI_SPEAK_GUARD_S   = 0.15  # Echo guard: ignore VAD/RTP RX for 150ms line transit after AI stops speaking
 _PRE_SPEECH_BUFFER_MS    = 160   # Ring buffer: 160ms pre-speech audio
+_PRE_SPEECH_FRAMES       = max(1, _PRE_SPEECH_BUFFER_MS // 20)
 _CALL_INACTIVITY_TIMEOUT = float(getattr(settings, "CALL_INACTIVITY_TIMEOUT_SECONDS", 600))  # 10 minutes
 
-# Isolated speech fragments that do not represent actionable caller intent
-_INCOMPLETE_FRAGMENTS = {"and", "or", "so", "but", "because", "um", "uh", "ah", "like", "well", "hmm", "er"}
+# Isolated speech fragments / noise fillers that do not represent actionable caller intent
+_INCOMPLETE_FRAGMENTS = {"and", "or", "so", "but", "because", "um", "uh", "ah", "like", "well", "hmm", "er", "mm", "mhm", "huh"}
 
 # Genuine conversational closing phrases that indicate actual end of dialogue
 _GENUINE_CLOSING_PHRASES = [
@@ -87,8 +89,105 @@ def _is_genuine_closing_phrase(text: str) -> bool:
             w in txt_lower for w in ["bye", "goodbye", "that's all", "that is all", "that's it", "that's everything", "that is everything", "nothing else", "have a nice day", "have a good day", "have a great day"]
         )
     )
-    is_continuing_query = any(w in txt_lower for w in ["what", "when", "where", "who", "which", "how", "can i", "do you", "could you", "also", "and", "one more", "another", "book", "appointment"])
+    is_continuing_query = any(w in txt_lower for w in ["what", "when", "where", "who", "which", "how", "can i", "do you", "could you", "also", "and", "one more", "another", "book", "appointment", "appointments", "id", "schedule", "give", "share", "detail", "details"])
     return bool(has_closing_phrase and not is_continuing_query)
+
+
+def _is_noisy_unclear_turn(transcription: str, stt_conf: float, booking_session: Any = None) -> bool:
+    """
+    Detect short noisy/garbled low-confidence STT turns (e.g. conf ~ 0.61) that should not
+    trigger full RAG + LLM + TTS generation when no clear intent, entity, or question is present.
+    """
+    if stt_conf >= 0.68:
+        return False
+    txt = (transcription or "").strip()
+    if not txt:
+        return True
+    txt_lower = txt.lower()
+    words = txt_lower.split()
+    if len(words) > 4:
+        return False
+
+    # Preserve emails, numbers, dates/times, clear greetings, affirmations, or business keywords
+    if "@" in txt or len(re.sub(r'\D', '', txt)) >= 4:
+        return False
+    clear_tokens = {
+        "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "hello", "hi", "hey",
+        "bye", "goodbye", "thanks", "thank", "skip", "cancel", "confirm", "correct",
+        "today", "tomorrow", "demo", "book", "booking", "appointment", "price", "pricing",
+        "cost", "features", "galaxy", "crm", "erp", "hrms", "chat", "voice", "agent",
+        "help", "what", "who", "where", "when", "why", "how", "which", "tamil", "english",
+        "hindi", "kannada", "telugu", "recommend", "suggest", "location", "address",
+        "சரி", "ஆமாம்", "ஆமா", "இல்லை", "வேண்டாம்", "வணக்கம்", "நன்றி", "நாளை", "இன்று",
+        "sari", "aamaam", "illa", "vanakkam", "naalai", "indru",
+    }
+    stripped_words = {re.sub(r'[^\w\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF]', '', w) for w in words}
+    if stripped_words & clear_tokens:
+        return False
+
+    # If explicitly waiting for patient_name and input is a valid name (not just 1-char noise), keep it
+    if booking_session and getattr(booking_session, "last_asked_field", None) == "patient_name":
+        cand_name = booking_state_service.clean_person_name(txt)
+        if cand_name and booking_state_service.is_valid_person_name(cand_name) and len(cand_name) >= 3:
+            return False
+
+    return True
+
+
+_TTS_ABBREV_ENDINGS = (
+    "dr.", "mr.", "mrs.", "ms.", "prof.", "vs.", "etc.", "e.g.", "i.e.",
+    "no.", "sr.", "jr.", "dept.", "approx.", "a.m.", "p.m.", "am.", "pm."
+)
+
+
+def _split_tts_chunks(text: str, max_chars: int = 180) -> list:
+    """
+    Split a spoken response into short sentence/clause chunks so first-audio TTS
+    starts playing quickly instead of blocking on encoding an entire long block.
+    Preserves abbreviations, emails, numbers, and decimal points.
+    """
+    clean = (text or "").strip()
+    if not clean or len(clean) <= max_chars:
+        return [clean] if clean else []
+
+    raw_parts = re.split(r'(?<=[.!?])\s+', clean)
+    sentences = []
+    for part in raw_parts:
+        p = part.strip()
+        if not p:
+            continue
+        if sentences:
+            prev_last_word = sentences[-1].split()[-1].lower() if sentences[-1].split() else ""
+            if prev_last_word in _TTS_ABBREV_ENDINGS or len(p.split()) <= 2:
+                sentences[-1] = f"{sentences[-1]} {p}"
+                continue
+        sentences.append(p)
+
+    chunks = []
+    for sent in sentences:
+        if len(sent) <= max_chars:
+            chunks.append(sent)
+            continue
+        split_done = False
+        mid = len(sent) // 2
+        best_idx = -1
+        best_dist = len(sent)
+        for m in re.finditer(r'[,;:]\s+', sent):
+            left = sent[:m.start()].strip()
+            right = sent[m.end():].strip()
+            if len(left.split()) >= 4 and len(right.split()) >= 4 and "@" not in left.split()[-1]:
+                dist = abs(m.start() - mid)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = m.end()
+        if best_idx > 0:
+            chunks.append(sent[:best_idx].strip())
+            chunks.append(sent[best_idx:].strip())
+            split_done = True
+        if not split_done:
+            chunks.append(sent)
+
+    return [c for c in chunks if c]
 
 
 def _frame_rms(data: bytes) -> float:
@@ -241,14 +340,14 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
             if audioop.rms(raw_pcm16[start_idx:start_idx + FRAME_10MS], 2) > SILENCE_THRESH:
                 break
             start_idx += FRAME_10MS
-        start_idx = max(0, start_idx - (5 * FRAME_10MS))  # 50ms safety padding
+        start_idx = max(0, start_idx - (3 * FRAME_10MS))  # 30ms crisp leading pad
 
         end_idx = len(raw_pcm16)
         while end_idx - FRAME_10MS >= start_idx:
             if audioop.rms(raw_pcm16[end_idx - FRAME_10MS:end_idx], 2) > SILENCE_THRESH:
                 break
             end_idx -= FRAME_10MS
-        end_idx = min(len(raw_pcm16), end_idx + (15 * FRAME_10MS))  # 150ms safety padding
+        end_idx = min(len(raw_pcm16), end_idx + (8 * FRAME_10MS))  # 80ms crisp trailing pad
 
         if end_idx > start_idx:
             raw_pcm16 = raw_pcm16[start_idx:end_idx]
@@ -719,8 +818,11 @@ class SipCallSession:
         self._last_rtp_seq_end: Optional[int] = None
         self.transcript_language = "en"
         self.ai_response_language = "en"
-        self.selected_tts_provider = "murf"
-        self.selected_tts_voice = "en-IN-isha"
+        _init_v, _, _init_p = language_service.get_tts_voice_and_model("en")
+        self.selected_tts_provider = _init_p
+        self.selected_tts_voice = _init_v
+        self.actual_tts_provider = _init_p
+        self.actual_tts_voice = _init_v
         self.language_change_timestamp = datetime.now(timezone.utc).isoformat()
 
         # ── Two-Way Synchronized Call Recorder ───────────────────
@@ -1039,19 +1141,54 @@ class SipCallSession:
         if not in_ai_transmitting:
             self._noise_floor = max(4.0, min(35.0, self._noise_floor * 0.98 + rms * 0.02))
 
-        # Stream customer audio continuously to Deepgram streaming STT session
-        try:
-            self.deepgram_session.feed_pcm16_audio(s16)
-        except Exception:
-            pass
+        # Stream customer audio continuously to Deepgram streaming STT session;
+        # if Deepgram is disconnected, queue raw frames for local VAD/Whisper fallback so caller is never ignored.
+        dg = getattr(self, "deepgram_session", None)
+        if dg is not None and getattr(dg, "_connected", False):
+            try:
+                dg.feed_pcm16_audio(s16)
+            except Exception:
+                pass
+        else:
+            try:
+                if self._audio_queue.full():
+                    try:
+                        self._audio_queue.get_nowait()
+                    except Exception:
+                        pass
+                self._audio_queue.put_nowait(audio_bytes)
+            except Exception:
+                pass
 
     # ── Concurrent pipeline ───────────────────────────────────────
 
     async def process_audio_loop(self):
-        """Maintain active session state while Deepgram streams audio and triggers callbacks."""
+        """Maintain active session state while Deepgram streams audio, with automatic local STT fallback if disconnected."""
         await self._emit_status("listening")
-        while not self.ended:
-            await asyncio.sleep(0.1)
+        fallback_tasks = []
+        try:
+            while not self.ended:
+                dg = getattr(self, "deepgram_session", None)
+                if not fallback_tasks and (dg is None or not getattr(dg, "_connected", False)):
+                    logger.warning(f"[STT_FALLBACK_ACTIVE] call_id={self.call_sid} Deepgram disconnected — activating local VAD/STT fallback loop")
+                    fallback_tasks = [
+                        asyncio.create_task(self._audio_drain_loop(), name=f"fallback_vad_{self.call_sid}"),
+                        asyncio.create_task(self._ai_processing_loop(), name=f"fallback_stt_{self.call_sid}"),
+                    ]
+                elif fallback_tasks and dg is not None and getattr(dg, "_connected", False):
+                    for t in fallback_tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*fallback_tasks, return_exceptions=True)
+                    fallback_tasks = []
+                    logger.info(f"[STT_FALLBACK_CLEARED] call_id={self.call_sid} Deepgram reconnected — resumed streaming STT")
+                await asyncio.sleep(0.1)
+        finally:
+            for t in fallback_tasks:
+                if not t.done():
+                    t.cancel()
+            if fallback_tasks:
+                await asyncio.gather(*fallback_tasks, return_exceptions=True)
 
     # ── Deepgram Callbacks ────────────────────────────────────────
 
@@ -1125,19 +1262,26 @@ class SipCallSession:
         if self.ended or getattr(self, "human_attended", False):
             return
         text = clean_transcript_text(transcript)
-        if not text or text.lower() in ("", " ", "[silence]", "[noise]", "<silence>", "<noise>", "...", ".", "-"):
+        clean_alpha = re.sub(r'[^a-zA-Z0-9\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF]', '', text)
+        if not text or not clean_alpha or text.lower() in ("", " ", "[silence]", "[noise]", "<silence>", "<noise>", "...", ".", "-"):
             logger.info(f"[DEEPGRAM_STT_EMPTY] utt_id={utt_id} (buffer cleared, no AI response generated)")
             return
 
-        # Suppress isolated dangling conjunctions and filler fragments from triggering turns
-        if text.lower() in _INCOMPLETE_FRAGMENTS:
+        # Suppress isolated dangling conjunctions and noise/filler fragments from triggering turns
+        if text.lower().strip(".,!? ") in _INCOMPLETE_FRAGMENTS:
             logger.info(f"[INCOMPLETE_SPEECH_FRAGMENT] Discarded isolated speech fragment: '{text}' utt_id={utt_id}")
             return
 
         now = time.monotonic()
 
-        # Suppress AI speech echo from becoming CUSTOMER_FINAL
-        if self._is_ai_echo(text):
+        has_slot_payload = (
+            "@" in text
+            or bool(booking_state_service.parse_spoken_email(text))
+            or len(re.sub(r'\D', '', text)) >= 7
+        )
+
+        # Suppress AI speech echo from becoming CUSTOMER_FINAL (never suppress real email/phone slot turns)
+        if not has_slot_payload and self._is_ai_echo(text):
             logger.warning(f"[AI_ECHO_FILTER] Discarded echoed AI transcript from CUSTOMER_FINAL: '{text}' utt_id={utt_id}")
             return
 
@@ -1166,12 +1310,12 @@ class SipCallSession:
         # Suppress duplicate identical/near-identical transcript arriving within 1.5s (only if AI has not spoken in between)
         last_ai_end = getattr(self, "_last_ai_speak_end_time", 0.0)
         last_tr_time = getattr(self, "_last_transcript_time", 0.0)
-        if clean_text and clean_text == clean_last and (now - last_tr_time) < 1.5 and last_ai_end < last_tr_time:
+        if not has_slot_payload and clean_text and clean_text == clean_last and (now - last_tr_time) < 1.5 and last_ai_end < last_tr_time:
             logger.info(f"[STT] Duplicate transcript within 1.5s ignored: '{text}' utt_id={utt_id}")
             return
 
         # If this is a stale shorter prefix of the already-processed full turn within 1.2s, ignore it
-        if clean_last and clean_text and len(clean_text) < len(clean_last) and clean_last.startswith(clean_text) and (now - last_tr_time) < 1.2:
+        if not has_slot_payload and clean_last and clean_text and len(clean_text) < len(clean_last) and clean_last.startswith(clean_text) and (now - last_tr_time) < 1.2:
             logger.info(f"[STT] Stale lagging fragment ignored (full turn already accepted): '{text}' utt_id={utt_id}")
             return
 
@@ -1466,6 +1610,17 @@ class SipCallSession:
 
         await self._emit_status("listening")
 
+        def _effective_silence_timeout() -> float:
+            bs = getattr(self, "booking_session", None)
+            if bs is not None:
+                last_f = getattr(bs, "last_asked_field", None)
+                b_state = str(getattr(bs, "state", "") or "")
+                if last_f in ("patient_name", "last_name", "email", "contact_number", "date") or any(
+                    k in b_state for k in ("PATIENT_NAME", "EMAIL", "PHONE", "WAITING_FOR_DATE")
+                ):
+                    return max(_SILENCE_TIMEOUT_S, _COLLECTING_GRACE_S)
+            return min(_SILENCE_TIMEOUT_S, 0.38)
+
         while not self.ended:
             try:
                 frame = await asyncio.wait_for(self._audio_queue.get(), timeout=0.04)
@@ -1474,7 +1629,7 @@ class SipCallSession:
                 if gate_open:
                     if silence_since is None:
                         silence_since = now
-                    if (now - silence_since) >= _SILENCE_TIMEOUT_S:
+                    if (now - silence_since) >= _effective_silence_timeout():
                         dur = len(speech_buffer) / 8000.0
                         logger.info(f"[VAD] speech_end (queue timeout) dur={dur:.2f}s utt_id={current_utt_id} call_sid={self.call_sid}")
                         await self._flush_speech(speech_buffer, current_utt_id, speech_start_time, silence_since)
@@ -1562,7 +1717,7 @@ class SipCallSession:
                     snapshot_bytes = bytes(speech_buffer)
                     asyncio.create_task(self._process_partial_speech(current_utt_id, snapshot_bytes, speech_start_time))
 
-                is_silence_timeout = (silence_since is not None and (now - silence_since) >= _SILENCE_TIMEOUT_S)
+                is_silence_timeout = (silence_since is not None and (now - silence_since) >= _effective_silence_timeout())
                 is_max_dur_reached = (dur >= _MAX_UTTERANCE_S)
 
                 if is_max_dur_reached:
@@ -1738,8 +1893,9 @@ class SipCallSession:
 
         text = transcription.strip()
         from src.utils.text_sanitizer import is_whisper_hallucination
-        if not text or is_whisper_hallucination(text):
-            logger.info(f"[STT] Hallucination discarded: '{text}' (buffer cleared, no AI response generated)")
+        clean_alpha = re.sub(r'[^a-zA-Z0-9\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF]', '', text)
+        if not text or not clean_alpha or text.lower().strip(".,!? ") in _INCOMPLETE_FRAGMENTS or is_whisper_hallucination(text):
+            logger.info(f"[STT] Empty/noise/hallucination discarded: '{text}' (buffer cleared, no AI response generated)")
             return
 
         now = time.monotonic()
@@ -1907,11 +2063,62 @@ class SipCallSession:
             f"\n  action=PROCESS_TURN"
         )
 
-        # Low confidence STT check (< 0.25)
+        # Low confidence STT check (< 0.25) & noisy short-turn guard (< 0.68) — never waste RAG + LLM on garbled noise
         _valid_short_tokens = {"yes", "yeah", "yep", "ok", "okay", "sure", "no", "nope", "சரி", "ஆமாம்", "ஆமா", "வேண்டாம்", "இல்லை", "sari", "aamaam", "venam", "vendaam", "illa"}
-        if metrics and metrics.get("confidence") is not None and stt_conf < 0.25 and txt_lower not in _valid_short_tokens and len(transcription.strip()) > 1:
-            clarify_text = "சார், கொஞ்சம் தெளிவாக சொல்ல முடியுமா?" if self.preferred_response_language == "ta" else "I'm sorry, I couldn't hear that clearly. Could you please repeat that?"
-            logger.info(f"[STT_LOW_CONFIDENCE] call_id={self.call_sid} conf={stt_conf:.2f} text='{transcription}' -> asking clarification")
+        _is_email_utterance = (
+            getattr(self.booking_session, "last_asked_field", None) == "email"
+            or any(w in txt_lower for w in ("@", "gmail", "yahoo", "outlook", ".com", ".in", ".org", "dot com"))
+        )
+        min_conf_thresh = 0.15 if _is_email_utterance else 0.25
+        _is_noisy_short = (
+            metrics is not None
+            and metrics.get("confidence") is not None
+            and not _is_email_utterance
+            and _is_noisy_unclear_turn(transcription, stt_conf, self.booking_session)
+        )
+        if metrics and metrics.get("confidence") is not None and (stt_conf < min_conf_thresh or _is_noisy_short) and txt_lower not in _valid_short_tokens and len(transcription.strip()) > 1:
+            _in_active_flow = bool(
+                self.booking_session
+                and (
+                    self.booking_session.is_active()
+                    or (getattr(self.booking_session, "workflow_mode", None) == "LEAD_COLLECTION" and not self.booking_session.is_completed)
+                )
+            )
+            if _in_active_flow and stt_conf >= min_conf_thresh:
+                # Route noisy turn through deterministic booking state machine (zero RAG/LLM) with repetition tracking
+                self.booking_session.conversation_language = self.preferred_response_language
+                fast_state_resp = booking_state_service.process_booking_turn(transcription, self.booking_session, turn_id=utt_id)
+                if fast_state_resp:
+                    logger.info(f"[NOISY_BOOKING_FAST_ROUTE] call_id={self.call_sid} conf={stt_conf:.2f} -> '{fast_state_resp}'")
+                    self.session_history.append({"role": "user", "text": transcription})
+                    self.session_history.append({"role": "model", "text": fast_state_resp})
+                    metrics["response_id"] = response_id
+                    metrics["source"] = "BOOKING_FAST_CLARIFY"
+                    await self._speak(fast_state_resp, "appointment_booking", metrics)
+                    return
+
+            _clarify_idx = getattr(self, "_low_conf_clarify_idx", 0)
+            self._low_conf_clarify_idx = _clarify_idx + 1
+            if self.preferred_response_language == "ta":
+                _ta_clarifies = (
+                    "சார், சரியா கேட்கல, கொஞ்சம் தெளிவா சொல்ல முடியுமா?",
+                    "மன்னிக்கவும், மறுபடியும் ஒரு தடவை மெதுவா சொல்லுங்க?",
+                    "உங்க குரல் தெளிவா கேட்கல, மீண்டும் சொல்ல முடியுமா?",
+                )
+                clarify_text = _ta_clarifies[_clarify_idx % len(_ta_clarifies)]
+            elif self.preferred_response_language == "hi":
+                _hi_clarifies = (
+                    "Maaf kijiye, theek se sunai nahi diya. Kripya dobara batayein?",
+                    "Kripya ek baar phir se saaf-saaf batayein?",
+                )
+                clarify_text = _hi_clarifies[_clarify_idx % len(_hi_clarifies)]
+            else:
+                _en_clarifies = (
+                    "I'm sorry, I couldn't hear that clearly. Could you please repeat that?",
+                    "Sorry, I didn't quite catch that. Could you say that again?",
+                )
+                clarify_text = _en_clarifies[_clarify_idx % len(_en_clarifies)]
+            logger.info(f"[STT_LOW_CONFIDENCE] call_id={self.call_sid} conf={stt_conf:.2f} text='{transcription}' -> asking varied clarification (skip RAG/LLM)")
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": clarify_text})
             metrics["response_id"] = f"ai_stt_clarify_{int(time.time()*1000)}"
@@ -2043,7 +2250,20 @@ class SipCallSession:
         # WAITING_FOR_TIME, WAITING_FOR_DATE, WAITING_FOR_DOCTOR, WAITING_FOR_CONFIRMATION),
         # booking state takes ABSOLUTE PRIORITY over general NLP intent classification.
         # An incoming email, phone, name, or time must never be classified as general_conversation or general_question.
-        if self.booking_session and self.booking_session.is_active():
+        _is_lead_flow_active = bool(
+            self.booking_session
+            and getattr(self.booking_session, "workflow_mode", None) == "LEAD_COLLECTION"
+            and not self.booking_session.is_completed
+        )
+        _has_email_turn = bool(
+            self.booking_session
+            and not self.booking_session.is_completed
+            and (
+                bool(booking_state_service.parse_spoken_email(transcription))
+                or getattr(self.booking_session, "last_asked_field", None) == "email"
+            )
+        )
+        if self.booking_session and (self.booking_session.is_active() or _is_lead_flow_active or _has_email_turn):
             _is_cancel = any(w in txt_lower for w in ["cancel booking", "cancel appointment", "stop booking", "dont book", "don't book", "never mind", "forget it", "leave it"])
             _is_emergency = any(w in txt_lower for w in ["emergency", "ambulance", "urgent care", "heart attack", "bleeding"])
             _is_transfer = any(w in txt_lower for w in ["transfer to human", "speak to human", "real person", "human agent", "receptionist"])
@@ -2103,6 +2323,12 @@ class SipCallSession:
                         await self._handle_booking_confirmed_termination()
                     return
 
+        # Broad product recommendation turns ("what do you recommend", "suggest a solution") should not stay pinned to a stale prior product
+        _is_broad_recommendation = (
+            any(w in txt_lower for w in ["recommend", "recommendation", "suggest", "suggestion", "best product", "which product", "which solution", "suit my", "for my business"])
+            and not any(p in txt_lower for p in ["galaxy", "voice agent", "hrms", "erp", "crm", "survey", "project management"])
+        )
+
         # Update and persist active discussion topic and context dynamically
         try:
             from src.services.context_service import context_service
@@ -2114,7 +2340,11 @@ class SipCallSession:
                 session=self.booking_session,
                 history=self.session_history,
             )
-            if ctx.active_topic:
+            if _is_broad_recommendation:
+                ctx.active_topic = None
+                self.booking_session.current_topic = None
+                self.booking_session.booking_data.pop("current_topic", None)
+            elif ctx.active_topic:
                 self.booking_session.current_topic = ctx.active_topic
                 self.booking_session.booking_data["current_topic"] = ctx.active_topic
                 self.booking_session.booking_data["last_discussed_product"] = ctx.active_topic
@@ -2126,9 +2356,10 @@ class SipCallSession:
                 "can you list", "what are", "who are", "which are", "tell me about", "where is", "where are",
                 "how much", "what is", "who is", "list the", "list all", "list departments", "list teachers",
                 "list doctors", "list services", "may i know", "can i know", "do you have", "what about",
-                "explain your services", "explain services", "can you explain", "what products", "what services"
+                "explain your services", "explain services", "can you explain", "what products", "what services",
+                "recommend", "recommendation", "suggest", "suggestion", "which product", "which solution", "best for"
             ])
-            or bool(re.search(r'^(?:what|who|which|how|where|when|can\s+you|could\s+you|tell\s+me|show|list|explain)\b', txt_lower))
+            or bool(re.search(r'^(?:what|who|which|how|where|when|can\s+you|could\s+you|tell\s+me|show|list|explain|recommend|suggest)\b', txt_lower))
         )
         is_demo_intent = any(k in txt_lower for k in [
             "want a demo", "want demo", "need a demo", "need demo", "schedule a demo", "schedule demo",
@@ -2202,6 +2433,7 @@ class SipCallSession:
 
         if is_callback_keyword:
             self.booking_session.workflow_mode = "LEAD_COLLECTION"
+            self.booking_session.booking_consent = True
             logger.info(
                 f"\n[CALLBACK_INTENT]"
                 f"\n  call_id={self.call_sid}"
@@ -2344,12 +2576,17 @@ class SipCallSession:
         except Exception as e:
             logger.warning(f"[SIP] Slot extraction error: {e}")
 
-        # Check for appointment details inquiry
+        # Check for appointment details / appointment ID inquiry (handles "appointments. ID." / "appointment id")
+        _txt_alnum = re.sub(r'[^a-z0-9\s]', ' ', txt_lower)
+        _txt_alnum = re.sub(r'\s+', ' ', _txt_alnum).strip()
         is_appt_details_q = (
             intent_name == "appointment_details_inquiry"
             or any(p in txt_lower for p in ["share the appointment details", "share my appointment details", "share appointment details", "share the date and time", "share date and time", "appointment details", "what are my appointment details", "my appointment details"])
+            or any(p in _txt_alnum for p in ["appointment id", "appointments id", "booking id", "reference id", "demo id", "give me some appointments", "give me appointment", "my appointments"])
+            or ("appointment" in _txt_alnum and any(w in _txt_alnum.split() for w in ["id", "details", "detail", "status", "reference"]))
         )
         if is_appt_details_q:
+            self._call_ending_scheduled = False
             ack_msg = booking_state_service.get_appointment_or_demo_details(self.booking_session)
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": ack_msg})
@@ -2359,15 +2596,25 @@ class SipCallSession:
             await self._speak(ack_msg, "appointment_details_inquiry", metrics)
             return
 
-        is_explicit_new_booking = any(w in txt_lower for w in ["new appointment", "another appointment", "book again", "book another", "one more appointment"])
+        is_explicit_new_booking = any(w in txt_lower for w in ["new appointment", "another appointment", "book again", "book another", "one more appointment", "schedule an appointment", "book an appointment"])
         if self.booking_session.is_completed:
             if is_explicit_new_booking:
+                self._call_ending_scheduled = False
                 self.booking_session.reset_for_new_booking()
                 should_route_booking = True
             else:
                 should_route_booking = False
                 clean_w = [re.sub(r'[^a-zA-Z0-9]', '', w) for w in txt_lower.split()]
-                if any(w in clean_w for w in ["yes", "yeah", "yep", "okay", "ok", "sure", "done", "fine", "alright"]):
+                has_new_request = any(
+                    w in clean_w for w in [
+                        "appointment", "appointments", "id", "book", "booking", "schedule", "demo",
+                        "question", "what", "which", "when", "how", "where", "who", "help",
+                        "tell", "explain", "give", "share", "detail", "details", "service", "services", "product", "products"
+                    ]
+                )
+                if has_new_request:
+                    self._call_ending_scheduled = False
+                if any(w in clean_w for w in ["yes", "yeah", "yep", "okay", "ok", "sure", "done", "fine", "alright"]) and not has_new_request:
                     # Look at last AI question in session history
                     last_ai = ""
                     for msg in reversed(self.session_history):
@@ -2411,7 +2658,7 @@ class SipCallSession:
                     metrics["ai_latency"] = metrics["ai_end"] - t_ai_start
                     await self._speak(ack_msg, "follow_up_ack", metrics)
                     return
-                elif any(w in clean_w for w in ["no", "nope", "nothing", "bye", "goodbye", "thanks", "thank", "thats all"]):
+                elif not has_new_request and any(w in clean_w for w in ["no", "nope", "nothing", "bye", "goodbye", "thanks", "thank", "thats all"]):
                     org_title = rag_service.get_organization_name(self.organization_id) or "CallZenza"
                     lang = getattr(self.booking_session, "conversation_language", getattr(self, "current_lang", "en"))
                     if lang in ("ta", "tanglish", "ta_mix"):
@@ -2670,7 +2917,8 @@ class SipCallSession:
             "location", "address", "policy", "appointment", "schedule", "menu", "facilities",
             "tell", "know", "detail", "details", "info", "information", "help", "consult",
             "consultation", "procedure", "package", "offer", "available", "can i", "do you",
-            "company", "organization", "hospital", "clinic", "business", "name"
+            "company", "organization", "hospital", "clinic", "business", "name",
+            "recommend", "recommendation", "suggest", "suggestion", "suitable", "best"
         ])
         dir_scope = "outbound" if getattr(self, "call_type", None) == CallType.OUTBOUND else "inbound"
         active_doc_for_rag = rag_service._resolve_active_document_id(
@@ -2712,7 +2960,13 @@ class SipCallSession:
             metrics["rag_start"] = t_rag_0
             rag_query = transcription
             cur_topic_val = getattr(self.booking_session, "current_topic", None) or getattr(self.booking_session, "booking_data", {}).get("current_topic")
-            if cur_topic_val:
+            _recent_u_texts = " ".join([h.get("text", "").lower() for h in self.session_history if h.get("role") in ("user", "human")][-2:]) if self.session_history else ""
+            if cur_topic_val and str(cur_topic_val).lower() == "galaxy chat" and (
+                getattr(self.booking_session, "booking_type", None) == "SALES_DEMO"
+                or getattr(self.booking_session, "booking_consent", False)
+            ) and not any(w in _recent_u_texts for w in ("galaxy", "chat")):
+                cur_topic_val = None
+            if cur_topic_val and not any(w in txt_lower for w in ("recommend", "recommendation", "suggest", "suggestion", "which product", "which solution")):
                 elliptical_indicators = [
                     "advantages", "advantage", "benefit", "benefits", "features", "feature",
                     "cost", "price", "pricing", "how does it work", "how it works", "tell me more",
@@ -2855,6 +3109,22 @@ class SipCallSession:
                         # Find sentence punctuation [.!?] followed by whitespace or end
                         delims = list(_re.finditer(r'([.!?]+)(?:\s+|$)', buffer))
                         if not delims:
+                            # If first unbroken clause grows long (>120 chars), flush at a comma clause boundary
+                            # so first-audio TTS starts promptly without waiting for the entire sentence.
+                            if len(buffer) >= 120:
+                                clause_m = _re.search(r'[,;:]\s+', buffer[50:])
+                                if clause_m:
+                                    cut_at = 50 + clause_m.end()
+                                    clause_cand = buffer[:cut_at].strip()
+                                    if len(clause_cand.split()) >= 8 and "@" not in clause_cand.split()[-1]:
+                                        if not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
+                                            try:
+                                                clean_c = clean_markdown_for_voice(clause_cand)
+                                                if clean_c:
+                                                    loop.call_soon_threadsafe(sentence_queue.put_nowait, clean_c)
+                                                    buffer = buffer[cut_at:].lstrip()
+                                            except RuntimeError:
+                                                return
                             continue
 
                         last_end = 0
@@ -3040,6 +3310,14 @@ class SipCallSession:
                     f"\n  language_validation_result={val_res}"
                 )
                 self.session_history.append({"role": "model", "text": full_response})
+                # Sync last_asked_field if LLM asked for caller's name so subsequent turns stay deterministic
+                _resp_l = full_response.lower()
+                if not getattr(self.booking_session, "patient_name", None) and any(
+                    np in _resp_l for np in ("உங்க பெயர்", "பெயரை", "full name", "your name", "aapka naam")
+                ):
+                    self.booking_session.last_asked_field = "patient_name"
+                    if getattr(self.booking_session, "booking_consent", False) or getattr(self.booking_session, "workflow_mode", None) == "LEAD_COLLECTION":
+                        self.booking_session.state = BookingState.COLLECTING_PATIENT_NAME
                 try:
                     from src.services.context_service import context_service
                     context_service.process_ai_turn(call_id=self.call_sid, response_text=full_response, session=self.booking_session)
@@ -3136,9 +3414,65 @@ class SipCallSession:
         async with self._speak_lock:
             if self.ended:
                 return
-            await self._speak_locked(text, intent, metrics)
+            is_already_pipelined = bool(metrics and metrics.get("pipelined_stream"))
+            chunks = _split_tts_chunks(text) if not is_already_pipelined else [text]
+            if len(chunks) <= 1:
+                await self._speak_locked(text, intent, metrics)
+                return
 
-    async def _speak_locked(self, text: str, intent: str = "", metrics: Dict[str, Any] = None):
+            self._ai_speaking_until = 0.0
+            self._barge_in_event.clear()
+            voice_id = getattr(self, "selected_tts_voice", None)
+            next_prefetch_task = None
+            try:
+                for idx, chunk in enumerate(chunks):
+                    if self.ended or self._barge_in_event.is_set():
+                        break
+                    prefetched_audio = None
+                    if next_prefetch_task is not None:
+                        try:
+                            prefetched_audio = await next_prefetch_task
+                        except Exception:
+                            prefetched_audio = None
+                        next_prefetch_task = None
+
+                    if idx + 1 < len(chunks) and not self.ended and not self._barge_in_event.is_set():
+                        next_prefetch_task = asyncio.create_task(
+                            tts_service.synthesize_speech_async(
+                                chunks[idx + 1],
+                                language=self.current_lang,
+                                voice_id=voice_id,
+                            )
+                        )
+
+                    c_metrics = dict(metrics) if metrics else {}
+                    c_metrics["pipelined_stream"] = True
+                    c_metrics["chunk_idx"] = idx
+                    c_metrics["is_chunk"] = True
+                    await self._speak_locked(chunk, intent, c_metrics, prefetched_audio=prefetched_audio)
+                    if metrics is not None and idx == 0:
+                        for k in ("tts_first_audio", "tts_latency_ms", "rtp_tx_start", "total_customer_to_speech_ms"):
+                            if k in c_metrics:
+                                metrics[k] = c_metrics[k]
+
+                remaining_wait = max(0.0, getattr(self, "_ai_speaking_until", 0.0) - time.monotonic())
+                if remaining_wait > 0.05 and not self.ended and not self._barge_in_event.is_set():
+                    try:
+                        await asyncio.wait_for(self._barge_in_event.wait(), timeout=remaining_wait)
+                        if not self.ended and self.audio_clear_callback:
+                            self.audio_clear_callback()
+                    except asyncio.TimeoutError:
+                        self._flush_rtp_tail()
+            finally:
+                if next_prefetch_task is not None and not next_prefetch_task.done():
+                    next_prefetch_task.cancel()
+                self._ai_speaking = False
+                self._last_ai_speak_end_time = time.monotonic()
+                self._ai_speaking_until = 0.0
+                if not self.ended:
+                    await self._emit_status("listening")
+
+    async def _speak_locked(self, text: str, intent: str = "", metrics: Dict[str, Any] = None, prefetched_audio: Optional[bytes] = None):
         # Task 6 & Task 7: Response Domain Validation before TTS synthesis
         is_valid_resp = True
         b_type = getattr(self, "business_type", "GENERAL") or "GENERAL"
@@ -3169,10 +3503,11 @@ class SipCallSession:
             f"\n  is_natural_spoken_tamil={is_spoken_ta}"
         )
 
-        # 1. Reset Deepgram STT turn buffer so previous acoustic frames never convert to customer final
-        if hasattr(self, "deepgram_session") and self.deepgram_session:
+        # 1. Reset Deepgram STT turn buffer only at the start of an AI utterance (never wipe mid-stream customer speech)
+        is_subsequent_chunk = bool(metrics and metrics.get("pipelined_stream") and metrics.get("chunk_idx", 0) > 0)
+        if not is_subsequent_chunk and hasattr(self, "deepgram_session") and self.deepgram_session:
             try:
-                self.deepgram_session.reset_turn()
+                self.deepgram_session.reset_turn(clear_audio_queue=False)
             except Exception as _reset_err:
                 logger.warning(f"[DEEPGRAM_RESET_WARN] call_id={self.call_sid}: {_reset_err}")
 
@@ -3194,9 +3529,25 @@ class SipCallSession:
                 f"language={self.current_lang} voice_id={getattr(self, 'selected_tts_voice', None)}"
             )
 
-            t0          = time.monotonic()
-            audio_bytes = await tts_service.synthesize_speech_async(text, language=self.current_lang, voice_id=getattr(self, 'selected_tts_voice', None))
-            elapsed     = time.monotonic() - t0
+            t0 = time.monotonic()
+            actual_provider = getattr(self, "selected_tts_provider", "murf")
+            actual_voice = getattr(self, "selected_tts_voice", "en-IN-isha")
+            if prefetched_audio and len(prefetched_audio) > 50:
+                audio_bytes = prefetched_audio
+            else:
+                audio_bytes = await tts_service.synthesize_speech_async(text, language=self.current_lang, voice_id=getattr(self, 'selected_tts_voice', None))
+                tts_meta = getattr(tts_service, "last_result", None)
+                if tts_meta and getattr(tts_meta, "actual_provider", None):
+                    actual_provider = tts_meta.actual_provider
+                    actual_voice = getattr(tts_meta, "voice_id", None) or actual_voice
+            self.actual_tts_provider = actual_provider
+            self.actual_tts_voice = actual_voice
+            elapsed = time.monotonic() - t0
+            is_opening_greeting_early = bool(metrics and metrics.get("is_greeting"))
+            is_protected_turn = bool(intent in ("language_switch", "CHANGE_LANGUAGE", "ACTIVE_SCRIPT_GREETING") or is_opening_greeting_early)
+            if not is_protected_turn and (self.ended or self._barge_in_event.is_set()):
+                logger.info(f"[BARGE_IN] Dropping synthesized TTS audio because customer already spoke: '{text[:40]}'")
+                return
             if metrics and "tts_first_audio" not in metrics:
                 metrics["tts_first_audio"] = time.monotonic()
                 metrics["tts_latency_ms"]  = round(elapsed * 1000)
@@ -3239,6 +3590,8 @@ class SipCallSession:
                 f"\n  requested_language={self.current_lang}"
                 f"\n  selected_voice_id={getattr(self, 'selected_tts_voice', 'en-IN-isha')}"
                 f"\n  selected_provider={getattr(self, 'selected_tts_provider', 'murf')}"
+                f"\n  actual_provider={getattr(self, 'actual_tts_provider', getattr(self, 'selected_tts_provider', 'murf'))}"
+                f"\n  actual_voice_id={getattr(self, 'actual_tts_voice', getattr(self, 'selected_tts_voice', 'en-IN-isha'))}"
                 f"\n  actual_voice_language={self.current_lang}"
                 f"\n  synthesis_status=SUCCESS"
             )
@@ -3305,8 +3658,8 @@ class SipCallSession:
                     "timestamp": ts,
                     "language": getattr(self, "detected_language", "English"),
                     "language_code": getattr(self, "current_lang", "en"),
-                    "tts_provider": getattr(self, "selected_tts_provider", "murf"),
-                    "tts_voice": getattr(self, "selected_tts_voice", "en-IN-isha"),
+                    "tts_provider": getattr(self, "actual_tts_provider", getattr(self, "selected_tts_provider", "murf")),
+                    "tts_voice": getattr(self, "actual_tts_voice", getattr(self, "selected_tts_voice", "en-IN-isha")),
                     "rag_source": "RAG" if (metrics and metrics.get("rag_used")) else "Active Knowledge Base",
                 }
                 if is_chunk:
@@ -3344,8 +3697,7 @@ class SipCallSession:
 
             if self.audio_send_callback and (is_switch_or_greeting or not self._barge_in_event.is_set()):
                 try:
-                    from src.config.env import settings
-                    tts_provider = getattr(settings, "TTS_PROVIDER", "murf").lower().strip()
+                    tts_provider = (getattr(self, "actual_tts_provider", None) or getattr(self, "selected_tts_provider", "murf")).lower().strip()
                     pcmu_bytes, pcm16_audio = await asyncio.to_thread(convert_tts_to_pcmu_and_pcm16, audio_bytes, tts_provider)
                     if pcmu_bytes and (is_switch_or_greeting or not self._barge_in_event.is_set()):
                         audio_play_dur = len(pcmu_bytes) / 8000.0
@@ -3599,10 +3951,11 @@ class SipCallSession:
         except Exception as exc:
             logger.error(f"[TTS] Error: {exc}")
         finally:
-            self._ai_speaking = False
-            self._last_ai_speak_end_time = time.monotonic()
-            if not self.ended:
-                await self._emit_status("listening")
+            if not (metrics and metrics.get("pipelined_stream")):
+                self._ai_speaking = False
+                self._last_ai_speak_end_time = time.monotonic()
+                if not self.ended:
+                    await self._emit_status("listening")
 
         utt_id = metrics.get("utt_id", "utt_?") if metrics else "utt_?"
         source_label = metrics.get("source") if metrics and metrics.get("source") else (

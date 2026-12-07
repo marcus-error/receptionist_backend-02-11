@@ -26,8 +26,9 @@ logger = logging.getLogger(__name__)
 
 
 def get_deepgram_api_key() -> str:
-    """Retrieve Deepgram API key strictly from environment / settings."""
-    key = getattr(settings, "DEEPGRAM_API_KEY", None) or os.getenv("DEEPGRAM_API_KEY", "")
+    """Retrieve Deepgram API key dynamically from .env / environment / settings."""
+    from src.config.env import get_dynamic_env_value
+    key = get_dynamic_env_value("DEEPGRAM_API_KEY", "") or ""
     return str(key).strip()
 
 
@@ -65,8 +66,8 @@ class DeepgramStreamingSession:
         on_error: Optional[Callable[[str, Exception], Any]] = None,
         sample_rate: int = 8000,
         model: str = "nova-3",
-        endpointing_ms: int = 300,
-        utterance_end_ms: int = 1000,
+        endpointing_ms: Optional[int] = None,
+        utterance_end_ms: Optional[int] = None,
         organization_id: Optional[int] = None,
         keywords: Optional[List[str]] = None,
         language: Optional[str] = None,
@@ -80,10 +81,12 @@ class DeepgramStreamingSession:
         self.keywords = keywords or []
         self.model = model or getattr(settings, "DEEPGRAM_MODEL", "nova-3") or "nova-3"
         self.language = normalize_deepgram_language(language or getattr(settings, "DEEPGRAM_LANGUAGE", "en") or "en")
-        raw_endpointing = endpointing_ms or getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 250) or 250
+        raw_endpointing = endpointing_ms if endpointing_ms is not None else (getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 250) or 250)
         self.endpointing_ms = max(200, min(500, int(raw_endpointing)))
-        raw_u_end = utterance_end_ms or getattr(settings, "DEEPGRAM_UTTERANCE_END_MS", 700) or 700
-        self.utterance_end_ms = max(500, min(1200, int(raw_u_end)))
+        raw_u_end = utterance_end_ms if utterance_end_ms is not None else (getattr(settings, "DEEPGRAM_UTTERANCE_END_MS", 1000) or 1000)
+        # Deepgram Streaming API strictly requires utterance_end_ms >= 1000 ms (rejects < 1000 with HTTP 400);
+        # sub-second turn endpointing is handled by endpointing_ms (250 ms).
+        self.utterance_end_ms = max(1000, min(2000, int(raw_u_end)))
 
         self._audio_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._ws = None
@@ -149,25 +152,29 @@ class DeepgramStreamingSession:
                         break
         logger.info(f"[DEEPGRAM_SESSION_RESET] call_id={self.call_id} clear_audio_queue={clear_audio_queue}")
 
-    def _build_ws_url(self) -> str:
+    def _build_ws_url(self, include_keyterms: bool = True, override_model: Optional[str] = None) -> str:
         """Build the Deepgram WebSocket URL with numerals, smart format, and dynamic org keywords."""
         lang_code = normalize_deepgram_language(getattr(self, 'language', 'en'))
+        model_name = override_model or self.model
+        safe_u_end = max(1000, int(getattr(self, "utterance_end_ms", 1000) or 1000))
         base_url = (
             f"wss://api.deepgram.com/v1/listen"
             f"?encoding=linear16"
             f"&sample_rate={self.sample_rate}"
             f"&channels=1"
-            f"&model={self.model}"
+            f"&model={model_name}"
             f"&language={lang_code}"
             f"&interim_results=true"
             f"&endpointing={self.endpointing_ms}"
-            f"&utterance_end_ms={self.utterance_end_ms}"
+            f"&utterance_end_ms={safe_u_end}"
             f"&smart_format=true"
             f"&punctuate=true"
             f"&numerals=true"
         )
         # Deepgram Nova-3 and multilingual endpoints reject 'keywords' with HTTP 400
-        is_multilingual_or_nova3 = ('nova-3' in str(self.model))
+        is_multilingual_or_nova3 = ('nova-3' in str(model_name))
+        if not include_keyterms:
+            return base_url
         kw_list = list(self.keywords)
         if not is_multilingual_or_nova3 and self.organization_id and not kw_list:
             try:
@@ -203,36 +210,65 @@ class DeepgramStreamingSession:
             logger.error(f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False reason='missing_api_key'")
             return False
 
-        url = self._build_ws_url()
         headers = {"Authorization": f"Token {api_key}"}
-        t0 = time.monotonic()
+        candidate_urls = [
+            (self._build_ws_url(include_keyterms=True), self.model),
+            (self._build_ws_url(include_keyterms=False), self.model),
+            (self._build_ws_url(include_keyterms=False, override_model="nova-2"), "nova-2"),
+        ]
+        # Deduplicate while preserving order
+        seen_urls = set()
+        unique_candidates = []
+        for u, m in candidate_urls:
+            if u not in seen_urls:
+                seen_urls.add(u)
+                unique_candidates.append((u, m))
 
-        try:
-            self._ws = await websockets.connect(
-                url,
-                additional_headers=headers,
-                ping_interval=20,
-                ping_timeout=20,
-                close_timeout=5,
-            )
-            self._connected = True
-            connect_dur_ms = round((time.monotonic() - t0) * 1000)
-            logger.info(
-                f"[DEEPGRAM_STREAM_CONNECTED] call_id={self.call_id} model={self.model} "
-                f"sample_rate={self.sample_rate} endpointing={self.endpointing_ms}ms "
-                f"connect_ms={connect_dur_ms} reconnect_count={self._reconnect_count}"
-            )
-            logger.info(
-                f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=True model={self.model} "
-                f"language={getattr(self, 'language', 'multi')} connect_ms={connect_dur_ms}"
-            )
-            return True
-        except Exception as exc:
-            self._connected = False
-            self._ws = None
-            logger.error(f"[DEEPGRAM_CONNECT_FAIL] call_id={self.call_id} error='{exc}' reconnect_count={self._reconnect_count}")
-            logger.error(f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False error='{exc}' url='{url}'")
-            return False
+        last_exc = None
+        last_url = unique_candidates[0][0]
+        for idx, (url, active_model) in enumerate(unique_candidates):
+            last_url = url
+            t0 = time.monotonic()
+            try:
+                self._ws = await websockets.connect(
+                    url,
+                    additional_headers=headers,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    close_timeout=5,
+                )
+                self._connected = True
+                connect_dur_ms = round((time.monotonic() - t0) * 1000)
+                logger.info(
+                    f"[DEEPGRAM_STREAM_CONNECTED] call_id={self.call_id} model={active_model} "
+                    f"sample_rate={self.sample_rate} endpointing={self.endpointing_ms}ms "
+                    f"utterance_end_ms={max(1000, self.utterance_end_ms)}ms "
+                    f"connect_ms={connect_dur_ms} reconnect_count={self._reconnect_count}"
+                )
+                logger.info(
+                    f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=True model={active_model} "
+                    f"language={getattr(self, 'language', 'multi')} connect_ms={connect_dur_ms}"
+                )
+                return True
+            except Exception as exc:
+                last_exc = exc
+                resp_obj = getattr(exc, "response", None)
+                body_detail = ""
+                if resp_obj is not None and getattr(resp_obj, "body", None):
+                    try:
+                        body_detail = f" body={bytes(resp_obj.body).decode('utf-8', errors='replace')}"
+                    except Exception:
+                        pass
+                logger.warning(
+                    f"[DEEPGRAM_CONNECT_RETRY] call_id={self.call_id} attempt={idx + 1}/{len(unique_candidates)} "
+                    f"model={active_model} error='{exc}'{body_detail}"
+                )
+
+        self._connected = False
+        self._ws = None
+        logger.error(f"[DEEPGRAM_CONNECT_FAIL] call_id={self.call_id} error='{last_exc}' reconnect_count={self._reconnect_count}")
+        logger.error(f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False error='{last_exc}' url='{last_url}'")
+        return False
 
     async def _reconnect(self) -> bool:
         """Attempt to reconnect the Deepgram WebSocket after a disconnect.
@@ -651,7 +687,7 @@ class DeepgramStreamingSession:
                 target_utt = self._current_utt_id
                 async def _debounce_interim_finalize(txt: str, conf: float, dur: float, target_id: str):
                     try:
-                        await asyncio.sleep(1.8)
+                        await asyncio.sleep(1.1)
                         if not self._turn_finalized and self._running and self._current_utt_id == target_id:
                             logger.info(f"[DEEPGRAM_ENDPOINT] Long interim fallback finalized: '{txt}' utt_id={target_id}")
                             self._speech_endpoint_time = time.monotonic()
@@ -706,7 +742,7 @@ class DeepgramStreamingSession:
                 target_utt = self._current_utt_id
                 async def _debounce_finalize(txt: str, conf: float, dur: float, target_id: str):
                     try:
-                        await asyncio.sleep(1.2)
+                        await asyncio.sleep(0.8)
                         if not self._turn_finalized and self._running and self._current_utt_id == target_id:
                             logger.info(f"[DEEPGRAM_ENDPOINT] Final chunk debounce finalized: '{txt}' utt_id={target_id}")
                             self._speech_endpoint_time = time.monotonic()

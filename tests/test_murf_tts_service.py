@@ -11,10 +11,10 @@ from src.config.env import settings
 
 
 def test_murf_tts_configuration():
-    """Verify Murf AI default voice, model, and environment credentials."""
+    """Verify Murf AI voice, GEN3 model default, and dynamic environment credentials."""
     api_key, voice_id, model = murf_tts.get_credentials()
-    assert voice_id == "en-US-natalie"
-    assert model == "GEN2"
+    assert bool(voice_id)
+    assert model == "GEN3"
     assert api_key is not None or os.getenv("MURF_API_KEY") is None or os.getenv("MURF_API_KEY") == api_key
 
 

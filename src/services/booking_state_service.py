@@ -1749,8 +1749,7 @@ class BookingStateService:
                 cand = cand.title()
             if BookingStateService.is_valid_person_name(cand):
                 return cand
-        cand = clean.title() if clean.isascii() else clean
-        return cand if BookingStateService.is_valid_person_name(clean) else None
+        return None
 
     @staticmethod
     def is_valid_person_name(name: Optional[str]) -> bool:
@@ -1777,6 +1776,9 @@ class BookingStateService:
         words = [w.lower() for w in clean.split()]
         if not words or len(words) > 4:
             return False
+        # Require at least one multi-character name token so single initials (e.g. "M") are never stored as full caller name
+        if not any(len(w) >= 2 for w in words):
+            return False
 
         _FORBIDDEN_NAME_TOKENS = {
             "how", "much", "what", "which", "why", "where", "when",
@@ -1796,9 +1798,11 @@ class BookingStateService:
             # Tamil conversational, emotional, filler, and unclear speech tokens
             "என்ன", "எதுக்கு", "ஏன்", "எப்படி", "எங்கே", "எப்பொழுது", "யார்",
             "கோச்சிகிட்டியா", "கோவமா", "கோவம்", "கோபம்", "அமைதியா",
-            "இல்லை", "சரி", "ஆமாம்", "திரும்ப", "சொன்னதே", "திருப்பி", "கேக்குற",
+            "இல்லை", "இல்ல", "சரி", "ஆமாம்", "ஆமா", "திரும்ப", "சொன்னதே", "திருப்பி", "கேக்குற",
             "வந்து", "சந்தி", "சந்திங்க", "சந்திக்க", "சந்திப்பு", "சந்திப்போம்", "பார்க்க", "பாக்க", "ஏன்னே", "ஏண்ணே", "அண்ணே", "தம்பி", "பாஸ்", "தலைவா",
             "சொல்லுங்க", "சொல்லு", "கேளுங்க", "கேளு", "பாருங்க", "இருங்க", "போங்க", "வாங்க",
+            "அது", "இது", "ம்ம்", "ஆ", "அம்", "உம்", "ஹலோ", "உங்க", "எங்க", "பெயர்",
+            "mm", "mhm", "uh", "um", "hmm", "er", "ah",
             "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
             "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
             "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -3549,35 +3553,23 @@ class BookingStateService:
                     return f"I could not find '{doctor_name or 'that person'}' in our directory. Could you please specify who you would like to book with?"
 
                 from src.routes.availability_routes import get_available_slots, get_current_business_datetime, find_next_available_slots
+                from src.services.calendar_verification_service import calendar_verification_service
                 now_dt = get_current_business_datetime(org_id=org_id, db=db)
                 selected_d = now_dt.date()
                 if target_date_str:
                     t_lower = target_date_str.lower()
-                    if "day after tomorrow" in t_lower:
+                    parsed_explicit = calendar_verification_service.parse_date(target_date_str, default=None, reference_now=now_dt)
+                    if parsed_explicit is not None:
+                        selected_d = parsed_explicit
+                    elif "day after tomorrow" in t_lower:
                         selected_d = selected_d + timedelta(days=2)
-                    elif "tomorrow" in t_lower or "naalai" in t_lower or "kal" in t_lower:
+                    elif re.search(r'\b(?:tomorrow|naalai|kal)\b', t_lower) or any(w in t_lower for w in ["நாளைக்கு", "நாளை"]):
                         selected_d = selected_d + timedelta(days=1)
-                    elif "today" in t_lower or "indru" in t_lower or "aaj" in t_lower:
+                    elif re.search(r'\b(?:today|indru|aaj)\b', t_lower) or any(w in t_lower for w in ["இன்று", "இன்னைக்கு"]):
                         selected_d = selected_d
-                    else:
-                        days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
-                        for idx, day_name in enumerate(days):
-                            if day_name in t_lower:
-                                days_ahead = idx - selected_d.weekday()
-                                if days_ahead < 0:
-                                    days_ahead += 7
-                                elif days_ahead == 0:
-                                    # Same day of week: use today if slots remain, otherwise next week
-                                    pass
-                                selected_d = selected_d + timedelta(days=days_ahead)
-                                break
-                        else:
-                            date_match = re.search(r'\b(\d{4}-\d{2}-\d{2})\b', t_lower)
-                            if date_match:
-                                try:
-                                    selected_d = datetime.strptime(date_match.group(1), "%Y-%m-%d").date()
-                                except ValueError:
-                                    pass
+
+                if selected_d < now_dt.date():
+                    return f"Sorry, {selected_d.strftime('%d %b %Y')} has already passed. Please choose today or a valid upcoming date."
 
                 slots_res = get_available_slots(staff_id=staff.id, selected_date=selected_d, db=db)
                 avail_slots = slots_res.get("available_slots", [])
@@ -3621,7 +3613,8 @@ class BookingStateService:
                             f"\n  total_slots={len(next_slots)}"
                             f"\n  offered_slots={slot_times_12h}"
                         )
-                        return f"There are no remaining slots available today for {staff_name_label}. The next available date is {next_d_label} with slots at {', '.join(slot_times_12h)}. Which time would you prefer?"
+                        day_ctx = "today" if selected_d == now_dt.date() else f"on {date_label}"
+                        return f"There are no remaining slots available {day_ctx} for {staff_name_label}. The next available date is {next_d_label} with slots at {', '.join(slot_times_12h)}. Which time would you prefer?"
 
                     if session:
                         session.offered_slots = []
@@ -3644,14 +3637,18 @@ class BookingStateService:
     def _normalize_date(self, text_date: str) -> str:
         from datetime import datetime, timedelta, timezone
         try:
-            from zoneinfo import ZoneInfo
-            from src.config.env import settings
-            tz_str = getattr(settings, "BUSINESS_TIMEZONE", None) or getattr(settings, "TIMEZONE", "Asia/Kolkata")
-            tz = ZoneInfo(tz_str)
-            now = datetime.now(tz)
+            from src.routes.availability_routes import get_current_business_datetime
+            now = get_current_business_datetime()
         except Exception:
-            tz = timezone(timedelta(hours=5, minutes=30))
-            now = datetime.now(tz)
+            try:
+                from zoneinfo import ZoneInfo
+                from src.config.env import settings
+                tz_str = getattr(settings, "BUSINESS_TIMEZONE", None) or getattr(settings, "TIMEZONE", "Asia/Kolkata")
+                tz = ZoneInfo(tz_str)
+                now = datetime.now(tz)
+            except Exception:
+                tz = timezone(timedelta(hours=5, minutes=30))
+                now = datetime.now(tz)
         
         t = text_date.lower().strip()
         if "day after tomorrow" in t:
@@ -4375,39 +4372,44 @@ class BookingStateService:
 
         extracted_date = None
         if not _skip_date_extraction:
-            if "day after tomorrow" in txt_lower or "நாளை மறுநாள்" in txt_lower or "naalai marunaal" in txt_lower:
-                extracted_date = self._normalize_date("day after tomorrow")
-                session.booking_data["relative_date"] = "day after tomorrow"
-            elif any(w in txt_lower for w in ["நாளைக்கு", "நாளை", "naalaikku", "naalai", "tomorrow", "kal"]):
-                extracted_date = self._normalize_date("tomorrow")
-                session.booking_data["relative_date"] = "tomorrow"
-            elif any(w in txt_lower for w in ["இன்று", "இன்னைக்கு", "innikku", "inniku", "inru", "today", "aaj"]):
-                extracted_date = self._normalize_date("today")
-                session.booking_data["relative_date"] = "today"
-            elif any(phrase in txt_lower for phrase in ["asap", "as soon as possible", "as early as possible", "earliest possible", "first available"]):
-                # ASAP scheduling preference: resolve against live availability starting today
-                extracted_date = self._normalize_date("today")
-                session.booking_data["relative_date"] = "today"
-            else:
-                # Check if 'may' is used as a modal auxiliary verb rather than the month May
-                is_modal_may = bool(re.search(r'\b(?:how|what|when|where|who|why)?\s*may\s+(?:i|we|you|be|have|ask|assist|help)\b|\b(?:i|you|we|it|they|he|she)\s+may\b', txt_lower))
-                standalone_months = r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b'
-                if not is_modal_may and (session.state == BookingState.WAITING_FOR_DATE or "in may" in txt_lower or "month of may" in txt_lower):
-                    standalone_months = r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b'
+            # Check explicit calendar date expressions FIRST (e.g. "March 12", "12 March", "2027-03-12")
+            # so relative words or substring collisions never replace an explicitly stated date with tomorrow.
+            is_modal_may = bool(re.search(r'\b(?:how|what|when|where|who|why)?\s*may\s+(?:i|we|you|be|have|ask|assist|help)\b|\b(?:i|you|we|it|they|he|she)\s+may\b', txt_lower))
+            standalone_months = r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b'
+            if not is_modal_may and (session.state == BookingState.WAITING_FOR_DATE or "in may" in txt_lower or "month of may" in txt_lower):
+                standalone_months = r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b'
 
-                date_match_exprs = [
-                    r'\b(next\s+month|next\s+week)\b',
-                    r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?\b',
-                    r'\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b',
-                    standalone_months,
-                    r'\b(\d{4}-\d{2}-\d{2})\b',
-                    r'\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b'
-                ]
-                for expr in date_match_exprs:
-                    m = re.search(expr, txt_lower)
-                    if m:
-                        extracted_date = self._normalize_date(m.group(0))
-                        break
+            date_match_exprs = [
+                r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,\s]+(\d{1,2})(?:st|nd|rd|th)?(?:[,\s]+(\d{4}))?\b',
+                r'\b(\d{1,2})(?:st|nd|rd|th)?[,\s]+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(\d{4}))?\b',
+                r'\b(\d{4}-\d{2}-\d{2})\b',
+                r'\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b',
+                r'\b(next\s+month|next\s+week)\b',
+                r'\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b',
+                standalone_months,
+            ]
+            for expr in date_match_exprs:
+                m = re.search(expr, txt_lower)
+                if m:
+                    extracted_date = self._normalize_date(m.group(0))
+                    if extracted_date:
+                        session.booking_data.pop("relative_date", None)
+                    break
+
+            if not extracted_date:
+                if "day after tomorrow" in txt_lower or "நாளை மறுநாள்" in txt_lower or "naalai marunaal" in txt_lower:
+                    extracted_date = self._normalize_date("day after tomorrow")
+                    session.booking_data["relative_date"] = "day after tomorrow"
+                elif re.search(r'\b(?:naalaikku|naalai|tomorrow|kal)\b', txt_lower) or any(w in txt_lower for w in ["நாளைக்கு", "நாளை"]):
+                    extracted_date = self._normalize_date("tomorrow")
+                    session.booking_data["relative_date"] = "tomorrow"
+                elif re.search(r'\b(?:innikku|inniku|inru|today|aaj)\b', txt_lower) or any(w in txt_lower for w in ["இன்று", "இன்னைக்கு"]):
+                    extracted_date = self._normalize_date("today")
+                    session.booking_data["relative_date"] = "today"
+                elif any(phrase in txt_lower for phrase in ["asap", "as soon as possible", "as early as possible", "earliest possible", "first available"]):
+                    # ASAP scheduling preference: resolve against live availability starting today
+                    extracted_date = self._normalize_date("today")
+                    session.booking_data["relative_date"] = "today"
                     
             if not extracted_date and (session.state == BookingState.WAITING_FOR_DATE or session.last_asked_field == "date"):
                 if not re.search(r'\b\d+\s*(?:days?|weeks?|months?|am|pm|o\'clock|hours?)\b', txt_lower):
@@ -4651,7 +4653,18 @@ class BookingStateService:
             "today", "tomorrow", "yesterday", "morning", "afternoon", "evening", "night", "noon", "clock"
         }
 
-        # 4-pre. Business Description Extraction (Must never overwrite caller name)
+        # 4-pre. Detect email / domain utterances so local-parts never leak into caller name
+        _looks_like_email_input = (
+            "@" in text
+            or bool(self.parse_spoken_email(text))
+            or bool(detect_incomplete_spoken_email(text))
+            or session.last_asked_field == "email"
+            or session.state in (BookingState.COLLECTING_EMAIL, BookingState.WAITING_FOR_EMAIL)
+            or any(k in txt_lower for k in ("gmail", "yahoo", "outlook", "hotmail", ".com", ".in", ".org", "dot com", "email", "e-mail", "mail id", "at the rate"))
+        )
+        _has_explicit_name_cue = bool(re.search(r'\b(?:my\s+(?:full\s+|first\s+|last\s+)?name\s+is|call\s+me|correct\s+name\s+is|change\s+my\s+name)\b', txt_lower))
+
+        # 4-pre-b. Business Description Extraction (Must never overwrite caller name)
         if re.search(r'\b(?:starting|running|launching|building|have|own|operating)\s+(?:a|an)?\s*(?:new\s+)?(?:business|company|startup|firm|shop|store|venture|enterprise)\b', txt_lower) or any(phrase in txt_lower for phrase in ["starting a business", "new business", "my business", "starting business", "starting new business"]):
             bus_desc = text.strip()
             session.booking_data["business_description"] = bus_desc
@@ -4671,36 +4684,41 @@ class BookingStateService:
             rf"{_conv_prefix}(?:en(?:noda|\s)?\s*(?:full\s+)?(?:peru|name)\s*(?:is)?)\s+([a-zA-Z\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\s]+)",
             rf"{_conv_prefix}(?:naam\s+(?:hai)?)\s+([a-zA-Z\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\s]+)",
         ]
-        for exp_pat in _explicit_name_patterns:
-            m_exp = re.search(exp_pat, text, re.IGNORECASE)
-            if m_exp:
-                raw_exp = m_exp.group(1).strip()
-                first_tok = raw_exp.split()[0].lower() if raw_exp else ""
-                if first_tok in _NON_NAME_WORDS:
-                    continue
-                raw_exp = re.sub(r'[\.\?\!\;]\s+.*$', '', raw_exp).strip()
-                raw_exp = re.sub(r'[,;]?\s*(?:and|&)?\s*(?:i\s+want|want\s+to|book|need|schedule|with|for|to|at|on|my\s+email|my\s+mail|my\s+phone|my\s+number|my\s+mobile|email|mail|phone|number|mobile).*$', '', raw_exp, flags=re.IGNORECASE).strip()
-                raw_exp = re.sub(r'\s+(?:what|how|when|where|why|can|could|do|does|is|are)\b.*$', '', raw_exp, flags=re.IGNORECASE).strip()
-                cand_exp = self.clean_person_name(raw_exp)
-                if cand_exp and self.is_valid_person_name(cand_exp):
-                    is_correction = bool(
-                        session.patient_name
-                        and session.patient_name.strip()
-                        and session.patient_name.strip().lower() != cand_exp.lower()
-                        and any(w in txt_lower for w in ["not", "no", "wrong", "actually", "i said", "correct name", "change my name", "update my name"])
-                    )
-                    if session.patient_name != cand_exp:
-                        if is_correction:
-                            logger.info(f"[NAME_CORRECTION] Correcting patient_name from '{session.patient_name}' to '{cand_exp}'")
-                            session.booking_data["name_just_corrected"] = True
-                        session.patient_name = cand_exp
-                        session.caller_name = cand_exp
-                        session.booking_data["patient_name"] = cand_exp
-                        session.booking_data["caller_name"] = cand_exp
-                    explicit_name_handled = True
-                    break
+        if not (_looks_like_email_input and not _has_explicit_name_cue):
+            for exp_pat in _explicit_name_patterns:
+                m_exp = re.search(exp_pat, text, re.IGNORECASE)
+                if m_exp:
+                    raw_exp = m_exp.group(1).strip()
+                    first_tok = raw_exp.split()[0].lower() if raw_exp else ""
+                    if first_tok in _NON_NAME_WORDS:
+                        continue
+                    raw_exp = re.sub(r'[\.\?\!\;]\s+.*$', '', raw_exp).strip()
+                    raw_exp = re.sub(r'[,;]?\s*(?:and|&)?\s*(?:i\s+want|want\s+to|book|need|schedule|with|for|to|at|on|my\s+email|my\s+mail|my\s+phone|my\s+number|my\s+mobile|email|mail|phone|number|mobile).*$', '', raw_exp, flags=re.IGNORECASE).strip()
+                    raw_exp = re.sub(r'\s+(?:what|how|when|where|why|can|could|do|does|is|are)\b.*$', '', raw_exp, flags=re.IGNORECASE).strip()
+                    cand_exp = self.clean_person_name(raw_exp)
+                    if cand_exp and self.is_valid_person_name(cand_exp):
+                        # Never let an email local-part token overwrite an already-captured caller name
+                        known_email_local = (session.email or "").split("@")[0].lower() if session.email else ""
+                        if session.patient_name and known_email_local and cand_exp.lower().replace(" ", "") in known_email_local and not _has_explicit_name_cue:
+                            continue
+                        is_correction = bool(
+                            session.patient_name
+                            and session.patient_name.strip()
+                            and session.patient_name.strip().lower() != cand_exp.lower()
+                            and any(w in txt_lower for w in ["not", "no", "wrong", "actually", "i said", "correct name", "change my name", "update my name"])
+                        )
+                        if session.patient_name != cand_exp:
+                            if is_correction:
+                                logger.info(f"[NAME_CORRECTION] Correcting patient_name from '{session.patient_name}' to '{cand_exp}'")
+                                session.booking_data["name_just_corrected"] = True
+                            session.patient_name = cand_exp
+                            session.caller_name = cand_exp
+                            session.booking_data["patient_name"] = cand_exp
+                            session.booking_data["caller_name"] = cand_exp
+                        explicit_name_handled = True
+                        break
 
-        if not explicit_name_handled:
+        if not explicit_name_handled and not (_looks_like_email_input and not _has_explicit_name_cue):
             has_explicit_time_query = bool(re.search(r'\b(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?)\b', txt_lower))
             if session.last_asked_field == "last_name":
                 # Caller is responding specifically to last name request
@@ -4776,12 +4794,20 @@ class BookingStateService:
                         session.field_status["patient_name"] = "INVALID"
 
             # Direct Standalone Name Correction:
-            # If caller says a single person name (e.g. "Sanjai." or "No, Sanjai." or "Actually Sanjai"):
-            if not explicit_name_handled and session.patient_name:
+            # If caller explicitly corrects their name (e.g. "No, Sanjai." or "Actually Sanjai"):
+            # Never trigger during email/phone/slot capture or from email local-part tokens.
+            _has_standalone_correction_cue = bool(re.match(r'^\s*(?:no|nope|actually|wrong\s+name|i\s+said|correct\s+name|not\s+that|change\s+(?:my\s+)?name)\b', txt_lower))
+            _allow_standalone_correction = (
+                _has_standalone_correction_cue
+                or session.last_asked_field in (None, "patient_name", "name")
+            ) and not _looks_like_email_input
+            if not explicit_name_handled and session.patient_name and _allow_standalone_correction:
                 cleaned_cand = re.sub(r'^(?:no,?\s+|nope,?\s+|actually,?\s+|wrong\s+(?:name,?\s+)?|i\s+said,?\s+|correct\s+name\s+(?:is,?\s+)?|not\s+that,?\s+)?', '', text, flags=re.IGNORECASE).strip().rstrip('.,?!')
                 if cleaned_cand and len(cleaned_cand.split()) <= 2 and not any(c.isdigit() for c in cleaned_cand) and "@" not in cleaned_cand:
                     cand_name = self.clean_person_name(cleaned_cand)
-                    if cand_name and self.is_valid_person_name(cand_name) and cand_name.lower() != session.patient_name.lower():
+                    known_email_local = (session.email or "").split("@")[0].lower() if session.email else ""
+                    is_email_local_echo = bool(known_email_local and cand_name and cand_name.lower().replace(" ", "") in known_email_local)
+                    if cand_name and not is_email_local_echo and self.is_valid_person_name(cand_name) and cand_name.lower() != session.patient_name.lower():
                         # Verify it's not a generic word, greeting, or business description
                         if not any(w in cand_name.lower().split() for w in _NON_NAME_WORDS):
                             logger.info(f"[BOOKING_CORRECTION] call_id={call_id} field=patient_name old_value='{session.patient_name}' new_value='{cand_name}'")
@@ -4797,11 +4823,19 @@ class BookingStateService:
         # 5. Email Extraction
         spoken_email = self.parse_spoken_email(text)
         if spoken_email:
-            if not session.email or session.state in (BookingState.WAITING_FOR_CONFIRMATION, BookingState.COLLECTING_EMAIL, BookingState.WAITING_FOR_EMAIL) or any(w in txt_lower for w in ["email", "mail", "change"]):
+            if (
+                not session.email
+                or session.state in (BookingState.WAITING_FOR_CONFIRMATION, BookingState.COLLECTING_EMAIL, BookingState.WAITING_FOR_EMAIL)
+                or getattr(session, "last_asked_field", None) == "email"
+                or any(w in txt_lower for w in ["email", "mail", "change"])
+            ):
                 logger.info(f"[BOOKING_EXTRACTION] call_id={call_id} field=email raw_value='{text}' extracted_value='{spoken_email}'")
                 session.email = spoken_email
+                session.booking_data["email"] = spoken_email
                 session.field_status["email"] = "COLLECTED"
                 session.booking_data["email_status"] = "COLLECTED"
+                session.booking_data.pop("email_declined", None)
+                session.booking_data.pop("email_skipped", None)
                 session.booking_data.pop("partial_email_domain", None)
                 session.booking_data.pop("incomplete_email_attempt", None)
         else:
@@ -5051,6 +5085,9 @@ class BookingStateService:
         if session.state in _active_booking_states or getattr(session, "last_asked_field", "") in ("patient_name", "contact_number", "email", "confirmation", "date", "time", "doctor", "service"):
             if not is_info_question and current_intent not in ("emergency/urgent request", "transfer request"):
                 return False
+            # Short noisy/garbled utterances (<= 4 words) without explicit FAQ/product nouns must stay inside booking state
+            if len(txt_lower.split()) <= 4 and not any(p in txt_lower for p in ("galaxy", "crm", "hrms", "erp", "pricing", "price", "cost", "features", "location", "address", "hours", "doctor list")):
+                return False
 
         # Check if customer's utterance is answering the active booking prompt:
         if txt_lower:
@@ -5141,18 +5178,17 @@ class BookingStateService:
         target_str = "for your product demo" if is_demo else (f"with {session.doctor}" if session.doctor else f"for {session.service or 'your appointment'}")
 
         def _build_summary_prompt() -> str:
-            p_name = session.patient_name or "there"
-            p_phone = session.contact_number or ""
-            p_email = f", Email: {session.email}" if session.email else (", Email: Skipped" if (session.booking_data.get("email_skipped") or session.booking_data.get("email_declined") or session.field_status.get("email") == "SKIPPED") else "")
-            p_loc = f", Location: {session.location}" if session.location else ""
-            p_date = session.date or "tomorrow"
+            p_name = (session.patient_name or "there").split()[0]
+            p_email = f", email {session.email}" if session.email else ""
+            p_loc = f", {session.location}" if session.location else ""
+            p_date = session.date or "to be scheduled"
             p_time = session.time or "10:00 AM"
             if lang in ("ta", "tanglish", "ta_mix"):
-                return f"நன்றி! உங்க விவரங்கள்: Name: {p_name}, Phone: {p_phone}{p_email}{p_loc}, {p_date} அன்று {p_time}-க்கு {target_str}. இந்த விவரங்கள் சரியா?"
+                return f"நன்றி {p_name}! Confirm பண்றேன்: {target_str}, {p_date} அன்று {p_time}{p_email}{p_loc}. Confirm பண்ணலாமா?"
             elif lang == "hi":
-                return f"Dhanyawad! Aapki updated details: Naam: {p_name}, Phone: {p_phone}{p_email}{p_loc}, {target_str} ke liye {p_date} ko {p_time} par. Kya yeh sab sahi hai?"
+                return f"Dhanyawad {p_name}! Confirm karein: {target_str}, {p_date} ko {p_time} par{p_email}{p_loc}. Kya main confirm kar doon?"
             else:
-                return f"Thank you! Here are your updated details: Name: {p_name}, Phone: {p_phone}{p_email}{p_loc}, {target_str} on {p_date} at {p_time}. Is everything correct now?"
+                return f"Just to confirm, {p_name}: {target_str} on {p_date} at {p_time}{p_email}{p_loc}. Should I go ahead and book this?"
 
         # 1. Natural presence / greeting check ("Hello?", "Are you there?")
         _PRESENCE_WORDS = {"hello", "hi", "hey", "hello there", "are you there", "can you hear me", "am i audible", "is anyone there", "can you hear", "hear me"}
@@ -5314,15 +5350,14 @@ class BookingStateService:
                     return _ret(resp)
 
             elif corr_field == "date":
-                cand_date = None
-                if any(w in txt_lower for w in ["tomorrow", "naalai", "naalaikku", "kal", "நாளை", "நாளைக்கு"]):
-                    cand_date = self._normalize_date("tomorrow")
-                    session.booking_data["relative_date"] = "tomorrow"
-                elif any(w in txt_lower for w in ["today", "inniku", "aaj", "இன்று", "இன்னைக்கு"]):
-                    cand_date = self._normalize_date("today")
-                    session.booking_data["relative_date"] = "today"
-                else:
-                    cand_date = self._normalize_date(text)
+                cand_date = self._normalize_date(text)
+                if not cand_date:
+                    if re.search(r'\b(?:tomorrow|naalai|naalaikku|kal)\b', txt_lower) or any(w in txt_lower for w in ["நாளை", "நாளைக்கு"]):
+                        cand_date = self._normalize_date("tomorrow")
+                        session.booking_data["relative_date"] = "tomorrow"
+                    elif re.search(r'\b(?:today|inniku|aaj)\b', txt_lower) or any(w in txt_lower for w in ["இன்று", "இன்னைக்கு"]):
+                        cand_date = self._normalize_date("today")
+                        session.booking_data["relative_date"] = "today"
                 if cand_date:
                     old_val = session.date
                     session.date = cand_date
@@ -5542,17 +5577,21 @@ class BookingStateService:
         # 6. Negation / Correction Handling
         if is_negation or any(w in txt_lower for w in ["change", "wrong", "mistake", "correct"]):
             # Priority 6a: Check if inline value was provided directly in this turn (e.g. "No, my name is Udaya", "No, I am available tomorrow")
-            has_tomorrow = any(w in txt_lower for w in ["tomorrow", "naalai", "naalaikku", "kal", "நாளை", "நாளைக்கு"])
-            has_today = any(w in txt_lower for w in ["today", "inniku", "aaj", "இன்று", "இன்னைக்கு"])
+            has_tomorrow = bool(re.search(r'\b(?:tomorrow|naalai|naalaikku|kal)\b', txt_lower) or any(w in txt_lower for w in ["நாளை", "நாளைக்கு"]))
+            has_today = bool(re.search(r'\b(?:today|inniku|aaj)\b', txt_lower) or any(w in txt_lower for w in ["இன்று", "இன்னைக்கு"]))
             cand_inline_date = None
-            if has_tomorrow:
-                cand_inline_date = self._normalize_date("tomorrow")
-                session.booking_data["relative_date"] = "tomorrow"
-            elif has_today:
-                cand_inline_date = self._normalize_date("today")
-                session.booking_data["relative_date"] = "today"
-            elif any(w in txt_lower for w in ["available", "book on", "reschedule to", "move to"]):
+            # Prefer explicit calendar date if stated (e.g. "No, not tomorrow, March 12")
+            if re.search(r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b', txt_lower):
                 cand_inline_date = self._normalize_date(text)
+            if not cand_inline_date:
+                if has_tomorrow and not re.search(r'\bnot\s+tomorrow\b', txt_lower):
+                    cand_inline_date = self._normalize_date("tomorrow")
+                    session.booking_data["relative_date"] = "tomorrow"
+                elif has_today and not re.search(r'\bnot\s+today\b', txt_lower):
+                    cand_inline_date = self._normalize_date("today")
+                    session.booking_data["relative_date"] = "today"
+                elif any(w in txt_lower for w in ["available", "book on", "reschedule to", "move to"]):
+                    cand_inline_date = self._normalize_date(text)
 
             if cand_inline_date:
                 old_val = session.date
@@ -5775,7 +5814,9 @@ class BookingStateService:
             return cached_resp
 
         def _ret(r: str) -> str:
-            dup_detected = bool(getattr(session, "last_ai_response", None) and r.strip().lower() == session.last_ai_response.strip().lower())
+            r = self._dedup_and_vary_prompt(session, r, lang)
+            recent_prompts = getattr(session, "_recent_ai_prompts", [])
+            dup_detected = bool(len(recent_prompts) >= 2 and r.strip().lower() == recent_prompts[-2].strip().lower())
             if dup_detected:
                 session._consecutive_duplicate_count = getattr(session, "_consecutive_duplicate_count", 0) + 1
             else:
@@ -5904,9 +5945,15 @@ class BookingStateService:
             self._log_conversation_turn(session, text, resp, "silence_reassurance", state_before=state_before)
             return _ret(resp)
 
-        # 3. Thank you / Gratitude closure check
+        # 3. Thank you / Gratitude closure check (skip if utterance also asks a question or requests appointment/ID)
         _THANKS_PHRASES = ["thank you", "thanks", "thank u", "many thanks", "thank you so much", "appreciated", "that's all", "thats all", "that is all"]
-        if any(tp in txt_lower for tp in _THANKS_PHRASES):
+        _has_post_thanks_request = any(
+            w in txt_lower for w in [
+                "appointment", "appointments", "id", "book", "booking", "schedule", "details",
+                "what", "when", "where", "which", "who", "how", "give me", "share", "tell me"
+            ]
+        )
+        if any(tp in txt_lower for tp in _THANKS_PHRASES) and not _has_post_thanks_request:
             first_name = (session.patient_name or "").split()[0] if session.patient_name else ""
             if session.is_completed:
                 if lang in ("ta", "tanglish", "ta_mix"):
@@ -6066,14 +6113,18 @@ class BookingStateService:
             self._log_conversation_turn(session, text, resp, "demo_contact_timeline", state_before=state_before)
             return _ret(resp)
 
-        # Check if caller asks to share appointment details or date and time
+        # Check if caller asks to share appointment details, date/time, or appointment ID
+        _txt_alnum_lead = re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9\s]', ' ', txt_lower)).strip()
         _APPT_DETAILS_Q = [
             "share the appointment details", "share my appointment details", "share appointment details",
             "share the date and time", "share date and time", "appointment details", "what are my appointment details",
             "what is my appointment details", "can you share the date and time", "my appointment details",
-            "check my appointment", "appointment status", "when is my appointment"
+            "check my appointment", "appointment status", "when is my appointment",
+            "appointment id", "appointments id", "booking id", "give me some appointments", "give me appointment"
         ]
-        if any(ad in txt_lower for ad in _APPT_DETAILS_Q):
+        if any(ad in txt_lower or ad in _txt_alnum_lead for ad in _APPT_DETAILS_Q) or (
+            "appointment" in _txt_alnum_lead and any(w in _txt_alnum_lead.split() for w in ["id", "details", "detail", "status", "reference"])
+        ):
             resp = self.get_appointment_or_demo_details(session)
             self._log_conversation_turn(session, text, resp, "appointment_details_inquiry", state_before=state_before)
             return _ret(resp)
@@ -6129,18 +6180,51 @@ class BookingStateService:
         logger.info(f"[LEAD_COLLECTION] session_id={session.session_id} missing_fields={missing} last_asked={session.last_asked_field}")
 
         if not missing:
-            session.state = BookingState.COMPLETED
-            session.is_completed = True
-            session.last_asked_field = None
             cust_name = session.patient_name or "there"
             req_name = session.requirement or session.service or session.booking_data.get("product") or "ERP software"
 
+            if session.state == BookingState.WAITING_FOR_CONFIRMATION or session.last_asked_field == "lead_confirmation":
+                _words_lc = set(re.sub(r'[^a-zA-Z\s]', ' ', txt_lower).split())
+                _is_lead_neg = bool(_words_lc & {"no", "nope", "wrong", "incorrect", "change", "update", "fix"}) and not bool(_words_lc & {"yes", "yeah", "yep", "confirm", "correct", "ok", "okay", "sure"})
+                if _is_lead_neg:
+                    resp = "No problem! What detail would you like to update — name, email, or phone number?"
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        resp = "சரிங்க, எந்த விவரத்தை மாற்ற வேண்டும் — பெயர், email, அல்லது phone number?"
+                    elif lang == "hi":
+                        resp = "Koi baat nahi! Kya badalna hai — naam, email, ya phone number?"
+                    self._log_conversation_turn(session, text, resp, "lead_correction_requested", state_before=state_before)
+                    return _ret(resp)
+                session.booking_data["lead_details_confirmed"] = True
+
+            _is_explicit_wrapup = (
+                any(p in txt_lower for p in ("that is all", "that's all", "thats all", "nothing else", "go ahead", "confirm", "please save", "book it"))
+                or (lang == "ta" and getattr(state_before or {}, "get", lambda *_: None)("last_asked_field") == "requirement")
+                or (lang == "ta" and session.last_asked_field == "requirement")
+            )
+            if not session.is_completed and not session.booking_data.get("lead_details_confirmed") and not _is_explicit_wrapup:
+                session.state = BookingState.WAITING_FOR_CONFIRMATION
+                session.last_asked_field = "lead_confirmation"
+                email_str = f", email {session.email}" if session.email else ""
+                if lang in ("ta", "tanglish", "ta_mix"):
+                    resp = f"நன்றி {cust_name}! உங்க விவரங்கள்: {cust_name}{email_str}, {req_name}. இதை confirm பண்ணலாமா?"
+                elif lang == "hi":
+                    resp = f"Dhanyawad {cust_name}! Confirm karein: {cust_name}{email_str}, {req_name}. Kya yeh sahi hai?"
+                else:
+                    resp = f"I've noted your details: {cust_name}{email_str}, for {req_name}. Should I confirm this?"
+                self._log_conversation_turn(session, text, resp, "lead_waiting_confirmation", state_before=state_before)
+                return _ret(resp)
+
+            session.state = BookingState.COMPLETED
+            session.is_completed = True
+            session.last_asked_field = None
+            session.booking_data["lead_saved"] = True
+
             if lang in ("ta", "tanglish", "ta_mix"):
-                resp = f"சரி சார், உங்க {req_name} requirement பதிவு பண்ணிட்டேன். எங்க team இந்த numberல உங்களை contact பண்ணுவாங்க. நன்றி!"
+                resp = f"சரி சார், உங்க {req_name} requirement பதிவு பண்ணிட்டேன். எங்க team இந்த numberல உங்களை contact பண்ணுவாங்க. வேற ஏதாவது உதவி வேணுமா?"
             elif lang == "hi":
-                resp = f"Dhanyawad, {cust_name}. Maine aapke contact details aur {req_name} requirement note kar liye hain. Hamari team aapse contact karegi. Aapka din shubh ho!"
+                resp = f"Dhanyawad, {cust_name}. Maine aapke contact details aur {req_name} requirement note kar liye hain. Hamari team aapse contact karegi. Kya main aapki aur koi madad kar sakta hoon?"
             else:
-                resp = f"Thank you, {cust_name}. I've noted your {req_name} requirement. Our team will contact you on this number. Have a wonderful day!"
+                resp = f"Thank you, {cust_name}. I've noted your {req_name} details and our team will contact you on this number. Is there anything else I can help you with?"
 
             try:
                 from src.services.lead_service import LeadService
@@ -6251,6 +6335,146 @@ class BookingStateService:
 
         return _ret("How else may I assist you?")
 
+    def _dedup_and_vary_prompt(self, session: BookingSession, r: str, lang: str = "en") -> str:
+        """
+        Track per-field prompt counts & recent AI responses across turns so the receptionist
+        never repeats the same name/email/phone/date/time question 3-4 times in a row.
+        After hitting retry limit on patient_name (3 attempts), advances cleanly instead of looping.
+        """
+        field = getattr(session, "last_asked_field", None) or ""
+        if not hasattr(session, "_field_prompt_counts"):
+            session._field_prompt_counts = {}
+        if not hasattr(session, "_recent_ai_prompts"):
+            session._recent_ai_prompts = []
+
+        # Clear counts for any field other than the currently asked field (e.g. moved forward!)
+        for k in list(session._field_prompt_counts.keys()):
+            if k != field:
+                session._field_prompt_counts.pop(k, None)
+
+        recent_lower = [p.strip().lower() for p in session._recent_ai_prompts[-4:]]
+        is_same_field_repeat = False
+        if field and field in ("patient_name", "email", "contact_number", "date", "time", "doctor"):
+            # Consider it a repeat if the same field is already pending (count >= 1) and still missing
+            field_missing = (
+                (field == "patient_name" and not session.patient_name)
+                or (field == "email" and not session.email and not session.booking_data.get("email_declined"))
+                or (field == "contact_number" and (not session.contact_number or session.contact_number == "Unknown"))
+                or (field == "date" and not session.date)
+                or (field == "time" and not session.time)
+                or (field == "doctor" and not session.doctor and not session.service)
+            )
+            if field_missing:
+                count = session._field_prompt_counts.get(field, 0) + 1
+                session._field_prompt_counts[field] = count
+                is_same_field_repeat = count >= 2
+            else:
+                count = 0
+                session._field_prompt_counts.pop(field, None)
+        else:
+            count = 0
+
+        is_exact_repeat = bool(r and r.strip().lower() in recent_lower)
+
+        if field == "patient_name" and (is_same_field_repeat or is_exact_repeat):
+            attempt = max(count, 2 if is_exact_repeat else 1)
+            if attempt == 2:
+                if lang in ("ta", "tanglish", "ta_mix"):
+                    r = "உங்க முதல் பெயர் மட்டும் சொன்னா போதும்."
+                elif lang == "hi":
+                    r = "Kripya sirf apna pehla naam batayein?"
+                else:
+                    r = "Just your first name is fine — what should I call you?"
+            elif attempt == 3:
+                if lang in ("ta", "tanglish", "ta_mix"):
+                    r = "பரவாயில்ல, மெதுவா உங்க பெயரை மட்டும் சொல்லுங்க."
+                elif lang == "hi":
+                    r = "Koi jaldi nahi, apna naam dhire se batayein."
+                else:
+                    r = "No rush — could you say your first name slowly once?"
+            elif attempt >= 4:
+                # Loop breaker: stop repeating the name prompt 4+ times; move forward gracefully
+                session._field_prompt_counts.pop("patient_name", None)
+                session.patient_name = session.patient_name or "Guest"
+                session.caller_name = session.caller_name or "Guest"
+                session.booking_data["patient_name_skipped"] = True
+                if not session.email and not session.booking_data.get("email_declined"):
+                    session.state = BookingState.COLLECTING_EMAIL
+                    session.last_asked_field = "email"
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "பரவாயில்ல சார், நாம அடுத்ததா போலாம். உங்க email address சொல்லுங்க."
+                    elif lang == "hi":
+                        r = "Koi baat nahi, aage badhte hain. Kripya apna email address batayein."
+                    else:
+                        r = "No worries, we can skip the name for now. What is your email address?"
+                elif not session.date and getattr(session, "workflow_mode", None) != SessionWorkflowMode.LEAD_COLLECTION:
+                    session.state = BookingState.WAITING_FOR_DATE
+                    session.last_asked_field = "date"
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "பரவாயில்ல சார், உங்க demo-க்கு எந்த தேதி வசதியாக இருக்கும்?"
+                    else:
+                        r = "No problem, we can continue with your demo — which date works best for you?"
+                else:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "பரவாயில்ல சார், உங்க demo booking-ல அடுத்ததா என்ன உதவி வேணும்?"
+                    else:
+                        r = "No problem, let's continue with your demo — how would you like to proceed?"
+
+        elif (is_exact_repeat or count >= 2) and field:
+            if field == "doctor":
+                is_hosp = (getattr(session, "business_type", "GENERAL") in ("HOSPITAL", "CLINIC") or getattr(session, "booking_type", "") == "HOSPITAL_APPOINTMENT")
+                if is_hosp:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "எங்கள் மருத்துவமனையில் General Medicine, Cardiology, மற்றும் Dental Care துறைகள் உள்ளன. நீங்கள் எந்த துறையை அல்லது மருத்துவரை தேர்வு செய்ய விரும்புகிறீர்கள்?"
+                    elif lang == "hi":
+                        r = "Hamare paas General Medicine, Cardiology, aur Dental Care departments hain. Aap kis vibhaag ya doctor ko chunna chahenge?"
+                    elif lang in ("kn", "kannada"):
+                        r = "ನಮ್ಮ ಆಸ್ಪತ್ರೆಯಲ್ಲಿ ಜನರಲ್ ಮೆಡಿಸಿನ್, ಕಾರ್ಡಿಯಾಲಜಿ ಮತ್ತು ದಂತ ಚಿಕಿತ್ಸೆ ವಿಭಾಗಗಳಿವೆ. ನೀವು ಯಾರನ್ನು ಸಂಪರ್ಕಿಸಲು ಬಯಸುತ್ತೀರಿ?"
+                    elif lang in ("te", "telugu"):
+                        r = "మా ఆసుపత్రిలో జనరల్ మెడిసిన్, కార్డియాలజీ మరియు డెంటల్ కేర్ విభాగాలు ఉన్నాయి. మీరు ఎవరిని సంప్రదించాలనుకుంటున్నారు?"
+                    else:
+                        r = "To help book your appointment, we have specialists in General Medicine, Cardiology, Dental Care, and Ayurvedic medicine. Which department or doctor would you prefer?"
+                else:
+                    b_name = getattr(session, "business_name", None) or "our team"
+                    r = f"To help you with {b_name}, which product, service, or demo would you prefer to discuss?"
+            elif field == "email":
+                if count >= 3:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "Email இல்லனா 'skip' சொல்லுங்க, நாம தொடரலாம்."
+                    elif lang == "hi":
+                        r = "Email na ho to 'skip' kahein, hum aage badh sakte hain."
+                    else:
+                        r = "If you prefer, say 'skip' and we can continue without an email."
+                elif is_exact_repeat:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "உங்க email id-ஐ மெதுவா சொல்ல முடியுமா, இல்ல 'skip' சொல்லுங்க?"
+                    else:
+                        r = "Could you please repeat your email address, or say 'skip'?"
+            elif field == "contact_number" and (is_exact_repeat or count >= 2):
+                if count >= 3:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "உங்க 10 இலக்க mobile number-ஐ ஒரு தடவை மெதுவா சொல்ல முடியுமா?"
+                    elif lang == "hi":
+                        r = "Kripya apna 10-digit mobile number ek baar dhire se batayein."
+                    else:
+                        r = "Could you slowly say your 10-digit mobile number once more?"
+                else:
+                    if lang in ("ta", "tanglish", "ta_mix"):
+                        r = "தயவுசெய்து உங்க contact number-ஐ மட்டும் சொல்லுங்க."
+                    elif lang == "hi":
+                        r = "Kripya apna contact number batayein."
+                    else:
+                        r = "Could you share your 10-digit phone number?"
+            elif field == "date" and is_exact_repeat:
+                r = "Could you please share which date works best for you, like today or tomorrow?"
+            elif field == "time" and is_exact_repeat:
+                r = "Which time slot would work best for you?"
+
+        session._recent_ai_prompts.append(r)
+        if len(session._recent_ai_prompts) > 6:
+            session._recent_ai_prompts = session._recent_ai_prompts[-6:]
+        return r
+
     def process_booking_turn(self, text: str, session: BookingSession, turn_id: Optional[str] = None) -> str:
         """
         Stateful Conversational Turn Processor.
@@ -6266,31 +6490,13 @@ class BookingStateService:
             return cached_resp
 
         def _ret(r: str) -> str:
-            # Anti-repetition loop prevention:
-            if getattr(session, "last_ai_response", None) and r.strip().lower() == session.last_ai_response.strip().lower():
+            active_lang = getattr(session, "conversation_language", "en")
+            recent_prompts = getattr(session, "_recent_ai_prompts", [])
+            prev_last = recent_prompts[-1] if recent_prompts else getattr(session, "last_ai_response", None)
+            dup_detected = bool(prev_last and r.strip().lower() == prev_last.strip().lower())
+            r = self._dedup_and_vary_prompt(session, r, active_lang)
+            if dup_detected:
                 session._consecutive_duplicate_count = getattr(session, "_consecutive_duplicate_count", 0) + 1
-                if session._consecutive_duplicate_count >= 1:
-                    active_lang = getattr(session, "conversation_language", "en")
-                    if getattr(session, "last_asked_field", "") == "doctor":
-                        is_hosp = (getattr(session, "business_type", "GENERAL") in ("HOSPITAL", "CLINIC") or getattr(session, "booking_type", "") == "HOSPITAL_APPOINTMENT")
-                        if is_hosp:
-                            if active_lang in ("ta", "tanglish", "ta_mix"):
-                                r = "எங்கள் மருத்துவமனையில் General Medicine, Cardiology, மற்றும் Dental Care துறைகள் உள்ளன. நீங்கள் எந்த துறையை அல்லது மருத்துவரை தேர்வு செய்ய விரும்புகிறீர்கள்?"
-                            elif active_lang == "hi":
-                                r = "Hamare paas General Medicine, Cardiology, aur Dental Care departments hain. Aap kis vibhaag ya doctor ko chunna chahenge?"
-                            elif active_lang in ("kn", "kannada"):
-                                r = "ನಮ್ಮ ಆಸ್ಪತ್ರೆಯಲ್ಲಿ ಜನರಲ್ ಮೆಡಿಸಿನ್, ಕಾರ್ಡಿಯಾಲಜಿ ಮತ್ತು ದಂತ ಚಿಕಿತ್ಸೆ ವಿಭಾಗಗಳಿವೆ. ನೀವು ಯಾರನ್ನು ಸಂಪರ್ಕಿಸಲು ಬಯಸುತ್ತೀರಿ?"
-                            elif active_lang in ("te", "telugu"):
-                                r = "మా ఆసుపత్రిలో జనరల్ మెడిసిన్, కార్డియాలజీ మరియు డెంటల్ కేర్ విభాగాలు ఉన్నాయి. మీరు ఎవరిని సంప్రదించాలనుకుంటున్నారు?"
-                            else:
-                                r = "To help book your appointment, we have specialists in General Medicine, Cardiology, Dental Care, and Ayurvedic medicine. Which department or doctor would you prefer?"
-                        else:
-                            b_name = getattr(session, "business_name", None) or "our team"
-                            r = f"To help you with {b_name}, which product, service, or demo would you prefer to discuss?"
-                    elif getattr(session, "last_asked_field", "") == "date":
-                        r = "Could you please share which date would work best for your appointment, such as today or tomorrow?"
-                    elif getattr(session, "last_asked_field", "") == "time":
-                        r = "Please let me know which time slot you would prefer, or let me know if another time works for you."
             else:
                 session._consecutive_duplicate_count = 0
 
@@ -6750,14 +6956,18 @@ class BookingStateService:
             self._log_conversation_turn(session, text, resp, "demo_contact_timeline", state_before=state_before)
             return _ret(resp)
 
-        # Check if caller asks to share appointment details or date and time
+        # Check if caller asks to share appointment details, date/time, or appointment ID
+        _txt_alnum_lead = re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9\s]', ' ', txt_lower)).strip()
         _APPT_DETAILS_Q = [
             "share the appointment details", "share my appointment details", "share appointment details",
             "share the date and time", "share date and time", "appointment details", "what are my appointment details",
             "what is my appointment details", "can you share the date and time", "my appointment details",
-            "check my appointment", "appointment status", "when is my appointment"
+            "check my appointment", "appointment status", "when is my appointment",
+            "appointment id", "appointments id", "booking id", "give me some appointments", "give me appointment"
         ]
-        if any(ad in txt_lower for ad in _APPT_DETAILS_Q):
+        if any(ad in txt_lower or ad in _txt_alnum_lead for ad in _APPT_DETAILS_Q) or (
+            "appointment" in _txt_alnum_lead and any(w in _txt_alnum_lead.split() for w in ["id", "details", "detail", "status", "reference"])
+        ):
             resp = self.get_appointment_or_demo_details(session)
             self._log_conversation_turn(session, text, resp, "appointment_details_inquiry", state_before=state_before)
             return _ret(resp)
@@ -7993,25 +8203,25 @@ class BookingStateService:
                 session.last_asked_field = "email"
 
                 if was_waiting_email and (is_email_attempt or len(txt_lower.split()) >= 1):
-                    resp = "I didn't catch the full email address. Could you please repeat or spell out your complete email address, or say 'skip' to continue without email?"
+                    resp = "I didn't catch the email. Please repeat it, or say 'skip'."
                     if lang in ("ta", "tanglish", "ta_mix"):
-                        resp = "முழு email address சரியாகக் கேட்கவில்லை. தயவுசெய்து உங்கள் complete email address-ஐ மீண்டும் சொல்லுங்கள், அல்லது 'skip' என்று சொல்லுங்கள்."
+                        resp = "Email சரியா கேட்கல. மறுபடியும் சொல்லுங்க, இல்ல 'skip' சொல்லுங்க."
                     elif lang == "hi":
-                        resp = "Mujhe poora email address theek se sunai nahi diya. Kripya apna poora email address dobara batayein ya 'skip' kahein."
+                        resp = "Email sunai nahi diya. Kripya dobara batayein ya 'skip' kahein."
                     elif lang in ("kn", "kannada"):
-                        resp = "ಪೂರ್ಣ email address ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ದಯವಿಟ್ಟು ನಿಮ್ಮ complete email address ಅನ್ನು ಮತ್ತೊಮ್ಮೆ ತಿಳಿಸಿ, ಅಥವಾ 'skip' ಎಂದು ಹೇಳಿ."
+                        resp = "Email ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಮತ್ತೊಮ್ಮೆ ಹೇಳಿ, ಅಥವಾ 'skip' ಎನ್ನಿ."
                     elif lang in ("te", "telugu"):
-                        resp = "పూర్తి email address సరిగ్గా వినబడలేదు. దయచేసి మీ complete email address మళ్ళీ చెప్పండి, లేదా 'skip' అని చెప్పండి."
+                        resp = "Email సరిగ్గా వినబడలేదు. దయచేసి మళ్ళీ చెప్పండి, లేదా 'skip' అనండి."
                 else:
-                    resp = f"Thanks, {first_name}. What is your email address so I can send your appointment confirmation?" if first_name else "What is your email address so I can send your appointment confirmation?"
+                    resp = f"Thanks, {first_name}. What is your email address?" if first_name else "What is your email address?"
                     if lang in ("ta", "tanglish", "ta_mix"):
-                        resp = "சரி. உறுதிப்படுத்தல் அனுப்ப உங்க email address சொல்லுங்க."
+                        resp = "சரி, உங்க email address சொல்லுங்க."
                     elif lang == "hi":
-                        resp = "Shukriya. Confirmation bhejne ke liye kripya apna email address batayein."
+                        resp = "Shukriya. Kripya apna email address batayein."
                     elif lang in ("kn", "kannada"):
-                        resp = "ಧನ್ಯವಾದಗಳು. ದೃಢೀಕರಣ ಕಳುಹಿಸಲು ನಿಮ್ಮ email address ತಿಳಿಸಿ."
+                        resp = "ಧನ್ಯವಾದಗಳು. ನಿಮ್ಮ email address ತಿಳಿಸಿ."
                     elif lang in ("te", "telugu"):
-                        resp = "ధన్యవాదాలు. కన్ఫర్మేషన్ పంపడానికి మీ email address తెలపండి."
+                        resp = "ధన్యవాదాలు. మీ email address చెప్పండి."
                 self._log_conversation_turn(session, text, resp, "waiting_for_email", state_before=state_before)
                 return _ret(resp)
 
@@ -8108,31 +8318,24 @@ class BookingStateService:
                 or getattr(session, "workflow_type", None) == "SALES_DEMO"
             )
             target_str = "for your product demo" if is_demo else (f"with {session.doctor}" if session.doctor else f"for {session.service or 'your appointment'}")
-            loc_str = f", Location: {session.location}" if session.location else ""
-            email_part = f", Email: {session.email}" if session.email else (", Email: Skipped" if (session.booking_data.get("email_skipped") or session.booking_data.get("email_declined") or session.field_status.get("email") == "SKIPPED") else "")
-            email_ta = f", Email: {session.email}" if session.email else (", Email: Skipped" if (session.booking_data.get("email_skipped") or session.booking_data.get("email_declined") or session.field_status.get("email") == "SKIPPED") else "")
-            email_hi = f", Email: {session.email}" if session.email else (", Email: Skipped" if (session.booking_data.get("email_skipped") or session.booking_data.get("email_declined") or session.field_status.get("email") == "SKIPPED") else "")
+            loc_str = f", {session.location}" if session.location else ""
+            email_short = f", email {session.email}" if session.email else ""
+            confirm_name = first_name or session.patient_name or "there"
 
             if lang in ("ta", "tanglish", "ta_mix"):
                 resp = (
-                    f"நன்றி {first_name or ''}! உங்க details confirm பண்றேன்: "
-                    f"Name: {session.patient_name}, Phone: {session.contact_number}"
-                    f"{email_ta}{f', Location: {session.location}' if session.location else ''}, "
-                    f"{session.date} அன்று {session.time}-க்கு {target_str}. இந்த details சரியா?"
+                    f"நன்றி {first_name or ''}! {session.date} அன்று {session.time}-க்கு {target_str}"
+                    f"{email_short}{loc_str}. Confirm பண்ணலாமா?"
                 )
             elif lang == "hi":
                 resp = (
-                    f"Dhanyawad, {first_name or ''}! Main aapki details confirm kar leta hoon: "
-                    f"Naam: {session.patient_name}, Phone: {session.contact_number}"
-                    f"{email_hi}{f', Location: {session.location}' if session.location else ''}, "
-                    f"{target_str} ke liye {session.date} ko {session.time} par. Kya yeh sab sahi hai?"
+                    f"Dhanyawad {first_name or ''}! {session.date} ko {session.time} par {target_str}"
+                    f"{email_short}{loc_str}. Kya main confirm kar doon?"
                 )
             else:
                 resp = (
-                    f"Thank you, {first_name or 'there'}! Let me confirm your details: "
-                    f"Name: {session.patient_name}, Phone: {session.contact_number}"
-                    f"{email_part}{loc_str}, {target_str} on {session.date} at {session.time}. "
-                    f"Is all of that correct?"
+                    f"Just to confirm, {confirm_name}: {target_str} on {session.date} at {session.time}"
+                    f"{email_short}{loc_str}. Should I confirm this?"
                 )
             self._log_conversation_turn(session, text, resp, "waiting_for_confirmation", state_before=state_before)
             return _ret(resp)
