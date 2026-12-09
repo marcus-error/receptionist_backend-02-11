@@ -38,7 +38,10 @@ INTENT_DEPARTMENT_LIST = "department_list"
 INTENT_ORGANIZATION_INFORMATION = "organization_information"
 INTENT_COMPANY_INFORMATION = "company_information"
 INTENT_BUSINESS_INFORMATION_QUERY = "company_information"
-INTENT_HOSPITAL_INFORMATION = INTENT_ORGANIZATION_INFORMATION
+INTENT_HOSPITAL_INFORMATION = "hospital_information"
+INTENT_HOSPITAL_BRANCH_INFORMATION = "hospital_branch_information"
+INTENT_HOSPITAL_LOCATION = "hospital_location"
+INTENT_DOCTOR_BY_DEPARTMENT = "doctor_by_department"
 INTENT_PRODUCT_INFORMATION = "product_information"
 INTENT_SERVICE_INFORMATION = "service_information"
 INTENT_PRODUCT_SERVICE_QUERY = "product_information"
@@ -377,6 +380,8 @@ class NLPService:
             and not any(w in txt for w in ["my name is", "i am", "call me", "book with dr", "book with stylist", "book with teacher"])
         )
         if is_doctor_or_staff_list:
+            if any(p in txt for p in [" in ", " for ", " under ", " department"]) and not any(w in txt for w in ["hospital", "branch"]):
+                return NLPResult(intent=INTENT_DOCTOR_BY_DEPARTMENT, confidence=0.98)
             return NLPResult(intent=INTENT_DOCTOR_LIST, confidence=0.98)
 
         # 4c. Staff Lookup / Department Staff Mapping (e.g. "who is in HR?", "who handles sales?")
@@ -403,7 +408,7 @@ class NLPService:
             "what departments", "departments do you have", "list departments", "which departments",
             "show departments", "department list", "list of departments", "our departments"
         ]) or (
-            any(w in txt for w in ["department", "departments", "branches", "specialties"])
+            any(w in txt for w in ["department", "departments", "specialties"])
             and any(w in txt for w in ["list", "what", "which", "show", "have", "irukka", "available", "tell me"])
             and not any(w in txt for w in ["my name is", "i am", "call me"])
         )
@@ -466,6 +471,23 @@ class NLPService:
         if is_service_list:
             return NLPResult(intent=INTENT_SERVICE_INFORMATION, confidence=0.98)
 
+        # 5b. Hospital / Branch Information & Location (never misroute hospital/branch names into doctor_information)
+        _has_doctor_person_cue = bool(re.search(r'\b(?:dr\.?\s+[a-zA-Z]+|doctor\s+[a-zA-Z]+)\b', txt))
+        _mentions_hospital_or_branch = any(w in txt for w in ["hospital", "hospitals", "branch", "branches", "clinic", "centre", "center"])
+        if _mentions_hospital_or_branch and not _has_doctor_person_cue and not any(w in txt for w in ["book", "schedule", "appointment", "reserve", "cancel"]):
+            if any(w in txt for w in ["what doctors", "which doctors", "doctors available", "available doctors", "doctor list", "list of doctors"]):
+                return NLPResult(intent=INTENT_DOCTOR_LIST, confidence=0.96)
+            if any(w in txt for w in ["location", "address", "where is", "where are"]):
+                return NLPResult(intent=INTENT_HOSPITAL_LOCATION, confidence=0.96)
+            if any(w in txt for w in ["branch", "branches"]) or bool(re.search(r'\b[a-zA-Z]+\s+hospital\b', txt)):
+                return NLPResult(intent=INTENT_HOSPITAL_BRANCH_INFORMATION, confidence=0.97)
+            return NLPResult(intent=INTENT_HOSPITAL_INFORMATION, confidence=0.96)
+
+        if any(w in txt for w in ["what doctors", "which doctors", "doctors are available", "available doctors", "doctor list", "list of doctors"]) and not _has_doctor_person_cue:
+            if any(p in txt for p in ["in ", "for ", "under ", "department"]):
+                return NLPResult(intent=INTENT_DOCTOR_BY_DEPARTMENT, confidence=0.96)
+            return NLPResult(intent=INTENT_DOCTOR_LIST, confidence=0.96)
+
         # 6. Staff / Doctor Information / Working Schedule Request (e.g. "tell me about Mr Rohit", "what does Dr. Harini do?", "what does Sanjay do?")
         is_doctor_info_or_schedule = (
             any(phrase in txt for phrase in [
@@ -474,9 +496,9 @@ class NLPService:
             ]) and (
                 any(w in txt for w in ["dr", "doctor", "physician", "specialist", "staff", "teacher", "stylist", "mr", "ms", "mrs", "mr.", "ms.", "mrs."])
                 or bool(re.search(r'\bwhat\s+does\s+[a-zA-Z]+\s+do\b', txt))
-                or bool(re.search(r'\btell\s+me\s+about\s+(?:dr\.?|mr\.?|ms\.?|mrs\.?)?\s*[a-zA-Z]+\b', txt))
+                or bool(re.search(r'\btell\s+me\s+about\s+(?:dr\.?|mr\.?|ms\.?|mrs\.?)\s+[a-zA-Z]+\b', txt))
             )
-            and not any(w in txt for w in ["book", "reserve", "want to book", "book appointment", "take appointment", "slot", "product", "company", "service", "hrms", "features", "feature", "engine", "capabilities", "capability", "technology", "voice agent", "ai engine"])
+            and not any(w in txt for w in ["book", "reserve", "want to book", "book appointment", "take appointment", "slot", "product", "company", "service", "hrms", "features", "feature", "engine", "capabilities", "capability", "technology", "voice agent", "ai engine", "hospital", "hospitals", "branch", "branches", "clinic", "location", "address"])
         ) or bool(re.search(r'\b(tell\s+me\s+about|schedule\s+of|working\s+hours\s+of|timing\s+of)\s+(dr|mr|ms|mrs)\.?\s*[a-zA-Z]+\b', txt))
 
         if is_doctor_info_or_schedule:

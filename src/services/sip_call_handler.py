@@ -728,7 +728,13 @@ class SipCallSession:
         self.business_name      = script_meta.get("business_name")
         self.business_type      = script_meta.get("business_type")
         self.booking_type       = script_meta.get("booking_type")
+        self.script_instructions = script_meta.get("script_instructions") or ""
         self.active_knowledge_id = active_knowledge_id or self.active_script_id or rag_service._resolve_active_document_id(self.organization_id, scope=dir_scope)
+        logger.info(
+            f"[ACTIVE_SCRIPT_RESOLVED] call_id={self.call_sid} organization_id={self.organization_id} "
+            f"script_id={self.active_script_id or 'none'} business_type={self.business_type or 'GENERAL'} "
+            f"booking_type={self.booking_type or 'BUSINESS_CONSULTATION'}"
+        )
 
         logger.info(
             f"\n[ACTIVE_SCRIPT_CONTEXT]"
@@ -3582,8 +3588,9 @@ class SipCallSession:
         _INFO_AND_TOPIC_INTENTS = (
             "emergency/urgent request", "transfer request", "product_information", "product_inquiry",
             "service_information", "product_service_query", "company_information", "organization_information",
-            "staff_lookup", "staff_availability", "doctor_information", "demo_rejection",
-            "erp_inquiry", "hrms_inquiry", "pricing_inquiry", "technical_question", "connection_reassurance",
+            "hospital_branch_information", "hospital_information", "hospital_location", "general_hospital_question",
+            "staff_lookup", "staff_availability", "doctor_information", "doctor_list", "doctor_by_department",
+            "demo_rejection", "erp_inquiry", "hrms_inquiry", "pricing_inquiry", "technical_question", "connection_reassurance",
         )
         is_intent_switch = (
             demo_rejection_detected
@@ -3725,7 +3732,7 @@ class SipCallSession:
             return
 
         is_lead_wf = getattr(self.booking_session, "workflow_mode", None) == "LEAD_COLLECTION" or intent_name == "callback"
-        selected_wf = ("LEAD_COLLECTION" if is_lead_wf else "APPOINTMENT_BOOKING") if should_route_booking else ("STAFF_DIRECTORY" if intent_name in ("staff_lookup", "staff_availability", "doctor_information") else "RAG_KNOWLEDGE_BASE")
+        selected_wf = ("LEAD_COLLECTION" if is_lead_wf else "APPOINTMENT_BOOKING") if should_route_booking else ("STAFF_DIRECTORY" if intent_name in ("staff_lookup", "staff_availability", "doctor_information", "doctor_list", "doctor_by_department") else "RAG_KNOWLEDGE_BASE")
         logger.info(
             f"\n[INTENT_ROUTING_DECISION]"
             f"\n  caller_utterance='{transcription}'"
@@ -3852,8 +3859,10 @@ class SipCallSession:
             return
 
         # ── Staff Directory Routing (Staff Lookup & Availability Only) ───
-        if intent_name in ("staff_lookup", "staff_availability", "doctor_information"):
+        if intent_name in ("staff_lookup", "staff_availability", "doctor_information", "doctor_list", "doctor_by_department"):
             is_hosp_domain = (self.business_type in ("HOSPITAL", "CLINIC") or self.booking_type == "HOSPITAL_APPOINTMENT")
+            _hosp_entity_match = re.search(r'\b([a-zA-Z]+(?:\s+[a-zA-Z]+)?)\s+hospital\b', txt_lower)
+            _has_doc_person = bool(re.search(r'\b(?:dr\.?\s+[a-zA-Z]+|doctor\s+[a-zA-Z]+)\b', txt_lower))
             if not is_hosp_domain:
                 logger.info(
                     f"\n[STAFF_DIRECTORY_ROUTING]"
@@ -3861,6 +3870,16 @@ class SipCallSession:
                     f"\n  booking_type={self.booking_type}"
                     f"\n  staff_lookup_required=False"
                     f"\n  lookup_reason=BUSINESS_TYPE_SOFTWARE_NO_STAFF_LOOKUP"
+                    f"\n  resolved_staff_id=None"
+                )
+            elif intent_name == "doctor_information" and (_hosp_entity_match or "branch" in txt_lower) and not _has_doc_person:
+                # Never search hospital/branch names in the staff directory; fall through to RAG_KNOWLEDGE_BASE
+                logger.info(
+                    f"\n[STAFF_DIRECTORY_ROUTING]"
+                    f"\n  active_script_id={self.active_script_id}"
+                    f"\n  booking_type={self.booking_type}"
+                    f"\n  staff_lookup_required=False"
+                    f"\n  lookup_reason=HOSPITAL_OR_BRANCH_ENTITY_SKIPPED"
                     f"\n  resolved_staff_id=None"
                 )
             else:
@@ -3871,10 +3890,29 @@ class SipCallSession:
                 try:
                     from src.config.database import SessionLocal
                     from src.services.staff_service import StaffService
+                    from src.models.staff import Staff
                     with SessionLocal() as db:
                         staff_svc = StaffService(db)
 
-                        if intent_name == "staff_lookup":
+                        if intent_name == "doctor_list":
+                            if _hosp_entity_match:
+                                hosp_cand = _hosp_entity_match.group(0).strip()
+                                if hosp_cand not in (org_title or "").lower():
+                                    logger.info(f"[HOSPITAL_ENTITY_CLARIFICATION] organization_id={self.organization_id} hospital='{hosp_cand}' org='{org_title}'")
+                                    staff_response = "I couldn't find that hospital in our current records. Could you confirm the hospital or branch name?"
+                            if not staff_response:
+                                active_docs = db.query(Staff).filter(
+                                    Staff.organization_id == self.organization_id,
+                                ).all()
+                                if active_docs:
+                                    resolved_staff_id = active_docs[0].id
+                                    logger.info(f"[RAG_STAFF_RETRIEVAL] organization_id={self.organization_id} count={len(active_docs)} retrieval_status=SUCCESS")
+                                    staff_response = "Certainly. Which department would you like to consult? I can check the doctors listed for that department."
+                                else:
+                                    logger.info(f"[RAG_STAFF_RETRIEVAL] organization_id={self.organization_id} count=0 retrieval_status=NOT_FOUND")
+                                    staff_response = f"Our staff directory currently has no available doctor records for {org_title}."
+
+                        elif intent_name in ("staff_lookup", "doctor_by_department"):
                             # Department-to-staff mapping (e.g. "Who is in HR?", "Who handles sales?")
                             dept_match = re.search(r'\b(?:in|handles?|for|of)\s+([a-zA-Z\s]{2,20}?)(?:\s+department|\s+team|\?|$)', txt_lower)
                             target_dept = dept_match.group(1).strip() if dept_match else ""
@@ -4050,6 +4088,10 @@ class SipCallSession:
             if rag_query == transcription and followup_info.get("is_followup") and followup_info.get("expanded_rag_query"):
                 rag_query = followup_info["expanded_rag_query"]
 
+            logger.info(
+                f"[KB_QUERY_BUILT] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} "
+                f"organization_id={self.organization_id} document_id={active_doc_for_rag or 'none'} query='{rag_query[:80]}'"
+            )
             try:
                 context = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -4106,6 +4148,10 @@ class SipCallSession:
                     f"snippet='{_redacted_snip.replace(chr(10), ' ')}'"
                 )
 
+            logger.info(
+                f"[KB_RELEVANCE_RESULTS] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} "
+                f"organization_id={self.organization_id} document_id={active_doc_for_rag or 'none'} chars={len(context or '')}"
+            )
             t_rag_1 = time.monotonic()
             metrics["rag_end"] = t_rag_1
             metrics["rag_latency_ms"] = round((t_rag_1 - t_rag_0) * 1000)
@@ -4158,6 +4204,15 @@ class SipCallSession:
             f"turn_id={turn_id} intent={intent_name} timestamp={time.time():.4f}"
         )
         logger.info(
+            f"[INTENT_NORMALIZED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} response_id={response_id} normalized_intent={intent_name} workflow={selected_wf}"
+        )
+        logger.info(
+            f"[CONVERSATION_CONTEXT_BUILT] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} organization_id={self.organization_id} script_id={self.active_script_id or 'none'} "
+            f"active_topic='{getattr(self.booking_session, 'current_topic', '') or ''}' language={self.current_lang}"
+        )
+        logger.info(
             f"[CONTEXT_RETRIEVAL_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
             f"turn_id={turn_id} latency_ms={metrics.get('context_latency_ms', 0)} timestamp={time.time():.4f}"
         )
@@ -4193,6 +4248,13 @@ class SipCallSession:
                         state_payload[k_ctx] = ctx_dict[k_ctx]
             if followup_info.get("is_followup") and followup_info.get("resolved_context"):
                 state_payload["resolved_followup_context"] = followup_info["resolved_context"]
+            if getattr(self, "script_instructions", ""):
+                state_payload["script_instructions"] = self.script_instructions
+            logger.info(
+                f"[FINAL_LLM_PROMPT_VALIDATED] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} "
+                f"response_id={response_id} organization_id={self.organization_id} script_id={self.active_script_id or 'none'} "
+                f"has_script_config={bool(state_payload.get('script_instructions'))} kb_chars={len(context or '')}"
+            )
 
             _gen_kwargs = dict(
                 text=transcription, context=context,
@@ -4445,6 +4507,10 @@ class SipCallSession:
                         f"[LLM_FIRST_SENTENCE] call_id={self.call_sid} utterance_id={utt_id} "
                         f"turn_id={turn_id} chars={len(sentence)} timestamp={time.time():.4f}"
                     )
+                    logger.info(
+                        f"[STREAM_SENTENCE_READY] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"turn_id={turn_id} response_id={response_id} chars={len(sentence)}"
+                    )
                 sentence_index += 1
                 await self._speak(sentence, intent_name, sent_metrics)
                 if sentence_index == 1:
@@ -4535,6 +4601,18 @@ class SipCallSession:
                 f"[KB_GROUNDED_RESPONSE_VALIDATION] call_id={self.call_sid} organization_id={self.organization_id} "
                 f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
                 f"response_id={response_id} validated={bool(full_response)}"
+            )
+            logger.info(
+                f"[RESPONSE_GENERATED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} response_id={response_id} chars={len(full_response or '')}"
+            )
+            logger.info(
+                f"[RESPONSE_GROUNDED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} response_id={response_id} rag_used={metrics['rag_used']}"
+            )
+            logger.info(
+                f"[TURN_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} response_id={response_id} latency_ms={metrics['ai_latency_ms']}"
             )
 
             # Context-preserving fallback if empty and turn was NOT interrupted/superseded

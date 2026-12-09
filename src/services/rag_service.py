@@ -567,24 +567,26 @@ class RagService:
                         "hrms", "erp", "voice agent", "developer", "platform", "cloud",
                         "api", "telesales", "walkin", "sales demo", "product demo"
                     ]
+                    domain_specs = [
+                        ("HOSPITAL", "HOSPITAL_APPOINTMENT", hosp_keywords, ["hospital", "clinic", "medical"]),
+                        ("SOFTWARE", "SALES_DEMO", soft_keywords, ["software", "crm", "saas", "erp", "ai"]),
+                        ("REAL_ESTATE", "PROPERTY_VISIT", ["real estate", "property", "apartment", "villa", "plot", "flat", "site visit", "bhk"], ["real estate", "property", "realty", "homes"]),
+                        ("HOTEL", "RESERVATION", ["hotel", "room", "suite", "check-in", "check-out", "reservation", "tariff", "banquet"], ["hotel", "resort", "inn", "hospitality"]),
+                        ("EDUCATION", "ADMISSION_ENQUIRY", ["admission", "course", "university", "college", "school", "tuition", "syllabus", "campus"], ["academy", "institute", "college", "school", "university"]),
+                        ("AUTOMOBILE", "TEST_DRIVE_OR_SERVICE", ["car", "vehicle", "test drive", "showroom", "service center", "mileage", "ev", "bike"], ["motors", "auto", "automobile", "showroom"]),
+                        ("SALON", "SALON_APPOINTMENT", ["salon", "spa", "haircut", "facial", "manicure", "pedicure", "stylist", "grooming"], ["salon", "spa", "beauty", "studio"]),
+                    ]
+                    best_domain = ("GENERAL", "BUSINESS_CONSULTATION", 0)
+                    for b_dom, bk_dom, kws, t_kws in domain_specs:
+                        sc = sum(content_lower.count(k) for k in kws)
+                        if any(tk in title_lower for tk in t_kws):
+                            sc += 15
+                        if sc > best_domain[2] and sc >= 3:
+                            best_domain = (b_dom, bk_dom, sc)
+                    business_type, booking_type = best_domain[0], best_domain[1]
 
-                    hosp_score = sum(content_lower.count(k) for k in hosp_keywords)
-                    soft_score = sum(content_lower.count(k) for k in soft_keywords)
-
-                    if any(k in title_lower for k in ["hospital", "clinic", "sarans", "medical"]):
-                        hosp_score += 15
-                    if any(k in title_lower for k in ["aminoid", "software", "crm", "saas"]):
-                        soft_score += 15
-
-                    if hosp_score > soft_score and hosp_score >= 3:
-                        business_type = "HOSPITAL"
-                        booking_type = "HOSPITAL_APPOINTMENT"
-                    elif soft_score > hosp_score and soft_score >= 3:
-                        business_type = "SOFTWARE"
-                        booking_type = "SALES_DEMO"
-                    else:
-                        business_type = "GENERAL"
-                        booking_type = "BUSINESS_CONSULTATION"
+                    # Extract concise active script behavioral configuration (first ~800 chars, stripped of extra whitespace)
+                    script_instructions = re.sub(r'\s+', ' ', doc_content).strip()[:800]
 
                     # Resolve business name from title / content
                     if "sarans hospital" in content_lower or "sarans hospital" in title_lower:
@@ -620,6 +622,7 @@ class RagService:
             "booking_type": booking_type,
             "permitted_products": permitted_products,
             "permitted_services": permitted_services,
+            "script_instructions": locals().get("script_instructions", ""),
             "content_length": len(doc_content),
         }
         logger.info(

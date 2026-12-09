@@ -491,6 +491,67 @@ class KnowledgeService:
         items = KnowledgeService._chunk_text_with_metadata(text)
         return [it["text"] for it in items]
 
+    @staticmethod
+    def _is_mostly_printable_text(text: str) -> bool:
+        if not text or "\x00" in text:
+            return False
+        sample = text[:4096]
+        printable = sum(1 for ch in sample if ch.isprintable() or ch in "\r\n\t")
+        return (printable / max(1, len(sample))) >= 0.85
+
+    def _extract_pdf_bytes(self, pdf_bytes: bytes, source_label: str = "") -> str:
+        """
+        Extracts text from PDF bytes safely.
+        Handles plain-text/UTF-8 files saved with a .pdf extension (missing %PDF- header)
+        as well as standard or slightly malformed PDFs (missing %%EOF).
+        """
+        import io
+
+        if not pdf_bytes.lstrip().startswith(b"%PDF-"):
+            for enc in ("utf-8", "utf-8-sig", "latin-1"):
+                try:
+                    decoded = pdf_bytes.decode(enc)
+                    if self._is_mostly_printable_text(decoded):
+                        logger.warning(
+                            f"[PDF EXTRACTION] '{source_label}' lacks %PDF- header; "
+                            f"extracted {len(decoded)} chars as plain text ({enc})."
+                        )
+                        return decoded.strip()
+                except UnicodeDecodeError:
+                    continue
+            raise ValueError("Invalid PDF file: missing %PDF- header and not readable text.")
+
+        try:
+            import pypdf
+        except ImportError:
+            raise HTTPException(
+                status_code=500,
+                detail="PDF parsing library 'pypdf' is missing.",
+            )
+
+        def _read_with_pypdf(raw_bytes: bytes) -> str:
+            reader = pypdf.PdfReader(io.BytesIO(raw_bytes), strict=False)
+            extracted_pages = []
+            for idx, page in enumerate(reader.pages):
+                try:
+                    page_text = page.extract_text()
+                    if page_text and page_text.strip():
+                        extracted_pages.append(page_text.strip())
+                except Exception as page_err:
+                    logger.warning(f"[PDF EXTRACTION] Skipping unreadable page {idx} in '{source_label}': {page_err}")
+            return "\n\n".join(extracted_pages)
+
+        try:
+            return _read_with_pypdf(pdf_bytes)
+        except Exception as pdf_err:
+            if b"%%EOF" not in pdf_bytes[-128:]:
+                logger.warning(f"[PDF EXTRACTION] Retrying '{source_label}' with appended %%EOF after error: {pdf_err}")
+                try:
+                    return _read_with_pypdf(pdf_bytes + b"\n%%EOF\n")
+                except Exception:
+                    pass
+            raise pdf_err
+
     def _extract_text(self, file_path: str, file_bytes: bytes, ext: str) -> str:
         """
         Extracts clean plain text across multiple document formats:
@@ -509,22 +570,7 @@ class KnowledgeService:
 
             # 2. PDF Documents
             if ext == "PDF":
-                try:
-                    import pypdf
-                except ImportError:
-                    raise HTTPException(
-                        status_code=500,
-                        detail="PDF parsing library 'pypdf' is missing.",
-                    )
-
-                with open(file_path, "rb") as pdf_file:
-                    reader = pypdf.PdfReader(pdf_file)
-                    extracted_pages = []
-                    for idx, page in enumerate(reader.pages):
-                        page_text = page.extract_text()
-                        if page_text:
-                            extracted_pages.append(page_text.strip())
-                    return "\n\n".join(extracted_pages)
+                return self._extract_pdf_bytes(file_bytes, source_label=file_path)
 
             # 3. Microsoft Word (.DOCX) Documents
             if ext == "DOCX":
@@ -565,9 +611,7 @@ class KnowledgeService:
                             if sub_ext in ["TXT", "MD", "CSV", "JSON", "HTML"]:
                                 extracted_texts.append(f"--- Document: {name} ---\n" + file_data.decode("utf-8", errors="ignore"))
                             elif sub_ext == "PDF":
-                                import pypdf
-                                reader = pypdf.PdfReader(io.BytesIO(file_data))
-                                pdf_text = "\n".join(p.extract_text() or "" for p in reader.pages)
+                                pdf_text = self._extract_pdf_bytes(file_data, source_label=name)
                                 extracted_texts.append(f"--- Document: {name} ---\n" + pdf_text)
                             elif sub_ext == "DOCX":
                                 with zipfile.ZipFile(io.BytesIO(file_data), 'r') as sub_zf:

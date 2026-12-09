@@ -4039,9 +4039,15 @@ class BookingStateService:
             # Extract service/department pattern dynamically from DB & RAG if no doctor candidate found
             if not candidate:
                 service_keywords = self.get_organization_services_and_departments(org_id)
-
+                _INTERNAL_FIELD_LABELS = {
+                    "appointment duration", "appointment date", "appointment time",
+                    "booking status", "customer name", "customer phone", "customer email",
+                    "patient name", "contact number", "phone number", "email address", "duration",
+                }
                 for sk in service_keywords:
                     sk_lower = sk.lower().strip()
+                    if not sk_lower or sk_lower in _INTERNAL_FIELD_LABELS:
+                        continue
                     if is_phrase_negated(sk, text):
                         session.invalidate_service_or_product(sk)
                         session.invalidate_department(sk)
@@ -4051,6 +4057,11 @@ class BookingStateService:
                     if re.search(r'\b' + re.escape(sk_lower) + r'\b', txt_lower):
                         candidate = sk.title()
                         break
+                if not candidate and any(p in txt_lower for p in ("general physician", "general doctor", "general med")):
+                    for sk in service_keywords:
+                        if "general" in sk.lower() and ("medicine" in sk.lower() or "physician" in sk.lower()):
+                            candidate = sk.title()
+                            break
 
             # Check active organization staff token match (Gated strictly to healthcare/hospital domains)
             if not candidate and not _skip_doctor_extraction and is_hospital_domain:
@@ -4228,6 +4239,20 @@ class BookingStateService:
                             session.booking_data.pop("pending_confirmation_entity", None)
 
                             if session.state in (BookingState.WAITING_FOR_DOCTOR, BookingState.BOOKING_STARTED):
+                                if not session.date:
+                                    session.state = BookingState.WAITING_FOR_DATE
+                                    session.last_asked_field = "date"
+                                elif not session.time:
+                                    session.state = BookingState.WAITING_FOR_TIME
+                                    session.last_asked_field = "time"
+                                else:
+                                    session.state = BookingState.COLLECTING_PATIENT_NAME
+                                    session.last_asked_field = "patient_name"
+                            elif session.state == BookingState.IDLE and getattr(session, "booking_consent", False):
+                                session.state = BookingState.WAITING_FOR_DATE if not session.date else BookingState.WAITING_FOR_TIME
+                                session.last_asked_field = "date" if not session.date else "time"
+
+                            if session.state in (BookingState.WAITING_FOR_DOCTOR, BookingState.BOOKING_STARTED):
                                 session.state = BookingState.WAITING_FOR_DATE
                                 session.last_asked_field = "date"
                             elif session.state == BookingState.IDLE and getattr(session, "booking_consent", False):
@@ -4258,6 +4283,20 @@ class BookingStateService:
                             session.booking_data.pop("user_requested_entity_term", None)
                             session.booking_data.pop("ambiguous_entity_candidate", None)
                             session.booking_data.pop("pending_confirmation_entity", None)
+
+                            if session.state in (BookingState.WAITING_FOR_DOCTOR, BookingState.BOOKING_STARTED):
+                                if not session.date:
+                                    session.state = BookingState.WAITING_FOR_DATE
+                                    session.last_asked_field = "date"
+                                elif not session.time:
+                                    session.state = BookingState.WAITING_FOR_TIME
+                                    session.last_asked_field = "time"
+                                else:
+                                    session.state = BookingState.COLLECTING_PATIENT_NAME
+                                    session.last_asked_field = "patient_name"
+                            elif session.state == BookingState.IDLE and getattr(session, "booking_consent", False):
+                                session.state = BookingState.WAITING_FOR_DATE if not session.date else BookingState.WAITING_FOR_TIME
+                                session.last_asked_field = "date" if not session.date else "time"
                     else:
                         # Doctor entity
                         if vname.lower() in getattr(session, "_rejected_doctors", set()):
@@ -4911,12 +4950,17 @@ class BookingStateService:
             and session.caller_phone not in ("Unknown", "Unknown Caller", "Private Number")
             and (not session.booking_data.get("trunk_did") or session.caller_phone.lstrip('+').lstrip('0') != session.booking_data.get("trunk_did").lstrip('+').lstrip('0'))
         ):
+            is_explicit_use_caller = any(p in txt_lower for p in [
+                "use that", "use this", "use this number", "use that number",
+                "same number", "this number", "use my number", "use caller", "that number"
+            ])
             is_affirm = (
                 any(w in txt_lower.split() for w in ["yes", "yeah", "yep", "sure", "correct", "fine", "ok", "okay", "ha", "haan", "sari", "aam"])
-                or any(p in txt_lower for p in ["use that", "use this", "that's fine", "that is fine", "same number", "this number", "use my number", "use caller", "that number", "use it", "sounds good", "looks good"])
+                or is_explicit_use_caller
+                or any(p in txt_lower for p in ["that's fine", "that is fine", "use it", "sounds good", "looks good"])
             )
             is_neg = any(w in txt_lower.split() for w in ["no", "nope", "different", "change", "not", "illa", "nahi"])
-            if is_affirm and not is_neg:
+            if is_explicit_use_caller or (is_affirm and not is_neg):
                 session.contact_number = session.caller_phone
                 session.booking_data["caller_id_confirmed"] = True
 
@@ -5622,7 +5666,7 @@ class BookingStateService:
             session.booking_data["details_confirmed"] = True
             session.booking_data["email_confirmed"] = bool(session.email)
             session.state = BookingState.BOOKING_PROCESSING
-            resp = self._execute_db_booking(session)
+            resp = self._execute_db_booking(session, request_text=text)
             self._log_conversation_turn(session, text, resp, "booking_executed", state_before=state_before)
             return _ret(resp)
 
@@ -6624,6 +6668,36 @@ class BookingStateService:
 
         lang = session.conversation_language
 
+        # Ambiguous cancellation vs department-change clarification (e.g. "I need to cancel the general medicine.")
+        if session.booking_data.get("pending_cancel_clarification"):
+            session.booking_data.pop("pending_cancel_clarification", None)
+            pend_dept = session.booking_data.pop("pending_cancel_department", None)
+            if any(w in txt_lower for w in ["change", "department", "other department", "switch"]):
+                session.department = None
+                session.doctor = None
+                session.doctor_id = None
+                session.booking_data.pop("department", None)
+                session.state = BookingState.WAITING_FOR_DOCTOR
+                session.last_asked_field = "doctor"
+                resp = "No problem. Which department or doctor would you prefer for this booking instead?"
+                self._log_conversation_turn(session, text, resp, "department_change_clarified", state_before=state_before)
+                return _ret(resp)
+            if any(w in txt_lower for w in ["cancel", "existing", "appointment"]):
+                session.booking_data["cancel_existing_confirmed_intent"] = True
+                resp = "Sure, I can help cancel your existing appointment. Could you please confirm the phone number or full name on the appointment?"
+                self._log_conversation_turn(session, text, resp, "existing_appointment_cancel_clarified", state_before=state_before)
+                return _ret(resp)
+
+        if any(w in txt_lower for w in ["cancel", "remove"]) and not any(w in txt_lower for w in ["existing appointment", "my appointment", "cancel appointment", "cancel booking"]):
+            org_depts = self.get_organization_services_and_departments(getattr(session, "organization_id", 1) or 1)
+            matched_cancel_dept = next((d for d in org_depts if d.lower() in txt_lower), None)
+            if matched_cancel_dept or any(p in txt_lower for p in ("general medicine", "general physician", "department")):
+                session.booking_data["pending_cancel_clarification"] = True
+                session.booking_data["pending_cancel_department"] = matched_cancel_dept or "that department"
+                resp = "Do you want to cancel an existing appointment, or would you like to change the department for this booking?"
+                self._log_conversation_turn(session, text, resp, "ambiguous_cancel_clarification", state_before=state_before)
+                return _ret(resp)
+
         # Emotional Questions during active booking (Tamil, Tanglish & English)
         is_emotional_q = (
             any(w in txt_lower for w in [
@@ -6780,6 +6854,21 @@ class BookingStateService:
         # Dedicated confirmation routing: If waiting for confirmation or in correction flow, route directly to handle_confirmation_turn
         if session.state in CORRECTION_AND_CONFIRMATION_STATES or (state_before and state_before.get("state") in CORRECTION_AND_CONFIRMATION_STATES):
             return self.handle_confirmation_turn(session, text, turn_id=turn_id, state_before=state_before)
+
+        # If booking execution is already in progress or already confirmed, prevent duplicate booking
+        if session.state in (BookingState.BOOKING_PROCESSING, BookingState.BOOKING):
+            if session.is_completed and session.appointment_id:
+                b_name = session.business_name or "our team"
+                if session.booking_type == "SALES_DEMO":
+                    resp = f"Your demo appointment is confirmed for {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. Thank you for calling {b_name}."
+                else:
+                    resp = f"Your appointment is already confirmed on {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. Thank you for calling {b_name}."
+                self._log_conversation_turn(session, text, resp, "booking_already_confirmed", state_before=state_before)
+                return _ret(resp)
+            if session.booking_data.get("_booking_in_progress"):
+                resp = "One moment please, I am completing your booking confirmation right now."
+                self._log_conversation_turn(session, text, resp, "booking_in_progress", state_before=state_before)
+                return _ret(resp)
 
         # If already booked/confirmed in this session
         is_already_confirmed = session.state in (BookingState.BOOKING_CONFIRMED, BookingState.CALL_TERMINATING, BookingState.CALL_COMPLETED, BookingState.BOOKED, BookingState.COMPLETED)
@@ -7808,8 +7897,14 @@ class BookingStateService:
             "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
         }
 
-        # Target label for date/time prompts (doctor, service, product, or department)
-        target_label = session.service or session.doctor or session.department or "consultation"
+        # Target label for date/time prompts (doctor, service, product, or department) — never leak internal schema labels
+        _INTERNAL_LABELS = {
+            "appointment duration", "appointment date", "appointment time",
+            "booking status", "customer name", "customer phone", "customer email",
+            "patient name", "contact number", "phone number", "email address", "duration",
+        }
+        raw_target_label = session.service or session.doctor or session.department or "consultation"
+        target_label = "consultation" if str(raw_target_label).strip().lower() in _INTERNAL_LABELS else raw_target_label
 
         # Incomplete name starter (e.g. "I am" / "I'm" / "My name is") must stay in COLLECTING_PATIENT_NAME
         _clean_incomplete_name = re.sub(r'[.!?,]+$', '', txt_lower).strip()
@@ -8259,6 +8354,8 @@ class BookingStateService:
             # Check if customer declines email or says they do not have one
             decline_phrases = [
                 "skip and continue without invite", "continue without invite", "without invite",
+                "continue without email", "proceed without email", "you can proceed without email",
+                "without email", "continue without an email", "proceed without an email",
                 "no invite", "without calendar invite", "no calendar invite", "dont send invite",
                 "don't send invite", "skip invite", "proceed without invite", "skip and continue",
                 "no email", "don't have an email", "don't have email", "dont have email", "no mail", 
@@ -8271,6 +8368,9 @@ class BookingStateService:
                 "email skip", "skip email", "i said skip", "skip this", "skip it"
             ]
             clean_token = txt_lower.strip().rstrip(".,!?")
+            is_phone_repeat_in_email = was_waiting_email and any(
+                p in txt_lower for p in ("use this number", "same number", "use that number", "this number", "use my number")
+            )
             is_explicit_decline = (
                 any(dp in txt_lower for dp in decline_phrases)
                 or (was_waiting_email and clean_token in ("no", "nope", "skip", "none", "na", "illa", "nahi", "விடுங்க", "ஸ்கிப்", "வேண்டாம்"))
@@ -8278,7 +8378,13 @@ class BookingStateService:
                 or session.booking_data.get("email_status") == "SKIPPED"
             )
 
-            if is_explicit_decline:
+            if is_phone_repeat_in_email:
+                session.state = BookingState.COLLECTING_EMAIL
+                session.last_asked_field = "email"
+                resp = "I already have your phone number saved. Email is optional — would you like to share an email address, or say 'skip' to continue?"
+                self._log_conversation_turn(session, text, resp, "phone_repeat_during_email", state_before=state_before)
+                return _ret(resp)
+            elif is_explicit_decline:
                 call_id = getattr(session, "call_sid", None) or getattr(session, "session_id", "unknown")
                 session.booking_data["email_declined"] = True
                 session.booking_data["email_confirmed"] = False
@@ -8434,8 +8540,8 @@ class BookingStateService:
             return _ret(resp)
 
         # STEP 9: All details collected & confirmed — Create Booking
-        session.state = BookingState.BOOKING
-        resp = self._execute_db_booking(session)
+        session.state = BookingState.BOOKING_PROCESSING
+        resp = self._execute_db_booking(session, request_text=text)
         self._log_conversation_turn(session, text, resp, "booking_executed", state_before=state_before)
         return _ret(resp)
 
@@ -8567,17 +8673,35 @@ class BookingStateService:
         except Exception as lead_err:
             logger.debug(f"[LeadService Auto-Save Note] {lead_err}")
 
-    def _execute_db_booking(self, session: BookingSession) -> str:
+    def _execute_db_booking(self, session: BookingSession, request_text: Optional[str] = None) -> str:
         """
         STAGE 2 BOOKING EXECUTION: Re-verifies availability immediately before DB commit.
         Includes idempotency check, email persistence, and post-booking notifications (Email + WhatsApp).
         Never pretends a booking happened unless database returns a valid appointment_id (>0).
         """
         lang = session.conversation_language
+        txt_lower = (request_text or "").strip().lower()
+
+        if txt_lower and any(w in txt_lower for w in ["cancel", "remove"]) and not any(w in txt_lower for w in ["existing appointment", "my appointment", "cancel appointment", "cancel booking"]):
+            session.state = BookingState.WAITING_FOR_CONFIRMATION
+            return "I have not confirmed the booking yet since you mentioned cancelling. Would you like to cancel this booking or change any details?"
 
         if session.is_completed and session.appointment_id:
+            if session.booking_type == "SALES_DEMO":
+                return f"Your demo appointment on {session.date} at {session.time} is already confirmed under Appointment ID #{session.appointment_id}."
             return f"Your appointment with {session.doctor} on {session.date} at {session.time} is already confirmed under Appointment ID #{session.appointment_id}."
 
+        if session.booking_data.get("_booking_in_progress"):
+            return "One moment please, your booking is already being processed."
+
+        # Validate mandatory booking fields before attempting DB commit
+        if not session.date or not session.time or not session.patient_name:
+            session.state = BookingState.WAITING_FOR_CONFIRMATION
+            session.booking_confirmed = False
+            session.is_completed = False
+            return "Some required booking details are missing. Could you please confirm your date, time, and full name?"
+
+        session.booking_data["_booking_in_progress"] = True
         try:
             from src.config.database import SessionLocal
             from src.services.appointment_service import AppointmentService
@@ -8587,11 +8711,16 @@ class BookingStateService:
             from src.services.calendar_verification_service import calendar_verification_service
 
             import time
+            import uuid
             t_booking_start = time.time()
 
             # Stage 2 Pre-commit date/time normalization and validation
             t_val0 = time.time()
-            if session.booking_type in ("SALES_DEMO", "BUSINESS_CONSULTATION") or session.business_type == "SOFTWARE":
+            is_demo_booking = (
+                session.booking_type in ("SALES_DEMO", "BUSINESS_CONSULTATION")
+                or session.business_type == "SOFTWARE"
+            )
+            if is_demo_booking:
                 doctor_name = "Representative"
                 dept_name = "Sales Team" if session.booking_type == "SALES_DEMO" else "Consultation"
             else:
@@ -8603,10 +8732,19 @@ class BookingStateService:
             normalized_time_str = calendar_verification_service.format_time_12h(time_24h)
             booking_validation_ms = max(1, int((time.time() - t_val0) * 1000))
 
-            # Idempotency check — prevent duplicate bookings
+            # Idempotency check — prevent duplicate bookings across repeated confirmations / barge-in
             org_id = getattr(session, "organization_id", 1) or 1
+            request_id = session.booking_data.get("booking_request_id")
+            if not request_id:
+                request_id = uuid.uuid4().hex
+                session.booking_data["booking_request_id"] = request_id
             idem_key = f"{org_id}:{session.session_id}:{doctor_name}:{normalized_date_str}:{normalized_time_str}:{session.patient_name}"
-            if session.booking_data.get("idempotency_key") == idem_key and session.appointment_id:
+            if (
+                (session.booking_data.get("idempotency_key") == idem_key or session.booking_data.get("committed_request_id") == request_id)
+                and session.appointment_id
+            ):
+                if is_demo_booking:
+                    return f"Your demo appointment on {normalized_date_str} at {normalized_time_str} is already confirmed under Appointment ID #{session.appointment_id}."
                 return f"Your appointment with {doctor_name} on {normalized_date_str} at {normalized_time_str} is already confirmed under Appointment ID #{session.appointment_id}."
             session.booking_data["idempotency_key"] = idem_key
 
@@ -8634,7 +8772,7 @@ class BookingStateService:
                 except Exception:
                     is_past_time_today = False
 
-                staff_rec = db.query(Staff).filter(Staff.name.ilike(f"%{doctor_name}%")).first() if doctor_name else None
+                staff_rec = None if is_demo_booking else (db.query(Staff).filter(Staff.name.ilike(f"%{doctor_name}%")).first() if doctor_name else None)
                 staff_id_val = staff_rec.id if staff_rec else (session.doctor_id or 1)
 
                 if is_past_time_today:
@@ -8785,6 +8923,7 @@ class BookingStateService:
                         session.booking_confirmed = True
                         session.state = BookingState.BOOKING_CONFIRMED
                         session.is_completed = True
+                        session.booking_data["committed_request_id"] = request_id
 
                         t_conf_start = time.time()
                         # Spoken confirmation without LLM dependency
@@ -8866,6 +9005,7 @@ class BookingStateService:
             session.state = BookingState.WAITING_FOR_CONFIRMATION
             session.booking_confirmed = False
             session.is_completed = False
+            session.appointment_id = None
             try:
                 from src.config.database import SessionLocal
                 from src.services.lead_service import LeadService
@@ -8887,6 +9027,8 @@ class BookingStateService:
             if lang in ("ta", "tanglish", "ta_mix"):
                 return "மன்னிக்கவும், calendar-ல அந்த time-ஐ confirm பண்ண முடியல. உங்க details save பண்ணியாச்சு, எங்க team உங்களை சீக்கிரமே contact பண்ணுவாங்க."
             return "I apologize, but we encountered an issue booking that slot in our calendar system. I have saved your details, and our team will follow up with you shortly to confirm your appointment."
+        finally:
+            session.booking_data.pop("_booking_in_progress", None)
 
 
 booking_state_service = BookingStateService()

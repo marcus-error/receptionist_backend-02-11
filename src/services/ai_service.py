@@ -241,6 +241,7 @@ class AIService:
         business_type: str = "GENERAL",
         booking_type: str = "BUSINESS_CONSULTATION",
         organization_location: Optional[str] = None,
+        script_instructions: Optional[str] = None,
     ) -> str:
         org_title = organization_name or "the organization"
         loc_clause = f" in {organization_location}" if organization_location else ""
@@ -258,6 +259,16 @@ class AIService:
         else:
             emotion_directive = "\nEMOTION/TONE ADAPTATION: Maintain a polite, professional, and attentive receptionist tone."
 
+        script_config_block = ""
+        if script_instructions and str(script_instructions).strip():
+            script_config_block = (
+                "\n=== ACTIVE SCRIPT CONFIGURATION (BEHAVIOUR & WORKFLOW GUIDE) ===\n"
+                "Follow this active business configuration dynamically (tone, greeting/closing, domain rules, and workflows). "
+                "Answer the customer's actual question naturally first—do not repeat a rigid script or force every turn into the same pitch:\n"
+                f"{str(script_instructions).strip()[:800]}\n"
+                "==================================================================\n"
+            )
+
         rag_mode_directive = (
             "\n=== ACTIVE RAG KNOWLEDGE BASE DIRECTIVE (RAG IS ACTIVE) ===\n"
             "An ACTIVE RAG Knowledge Base document is currently loaded for this conversation.\n"
@@ -274,7 +285,7 @@ class AIService:
             if is_rag_active else
             "\n=== DEFAULT AI RECEPTIONIST DIRECTIVE (NO ACTIVE RAG) ===\n"
             "No custom RAG document is currently active. Answer using neutral AI Receptionist behavior for " + org_title + " without inventing business details.\n\n"
-        )
+        ) + script_config_block
 
         continuity_rule = (
             "\n11. STRICT CONVERSATION CONTINUITY & STATE SURVIVAL:\n"
@@ -1293,7 +1304,8 @@ class AIService:
         system_prompt = self._get_system_instruction(
             organization_name=org_name, is_ongoing=is_ongoing, is_rag_active=is_rag_active,
             emotion=emotion, call_direction=call_direction, conversation_language=conversation_language,
-            business_type=business_type, booking_type=booking_type, organization_location=org_loc
+            business_type=business_type, booking_type=booking_type, organization_location=org_loc,
+            script_instructions=(conversation_state.get("script_instructions") if conversation_state else None),
         )
 
         if outbound_script:
@@ -1367,8 +1379,8 @@ class AIService:
             )
         if any(p in (text or "").lower() for p in ("discuss a project", "project discussion", "discuss about", "want to discuss")):
             product_grounding_note += (
-                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and ask whether "
-                "they would like our team to contact them or arrange a demo, without repeating a long generic pitch.\n"
+                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and respond naturally "
+                "based on their intent and the active business configuration, asking at most one relevant follow-up question.\n"
             )
 
         user_content = (
@@ -1863,7 +1875,8 @@ class AIService:
         system_prompt = self._get_system_instruction(
             organization_name=org_name, is_ongoing=is_ongoing, is_rag_active=is_rag_active,
             emotion=emotion, call_direction=call_direction, conversation_language=conversation_language,
-            business_type=business_type, booking_type=booking_type, organization_location=org_loc
+            business_type=business_type, booking_type=booking_type, organization_location=org_loc,
+            script_instructions=(conversation_state.get("script_instructions") if conversation_state else None),
         )
 
         if outbound_script:
@@ -1921,8 +1934,8 @@ class AIService:
             )
         if any(p in (text or "").lower() for p in ("discuss a project", "project discussion", "discuss about", "want to discuss")):
             product_grounding_note += (
-                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and ask whether "
-                "they would like our team to contact them or arrange a demo, without repeating a long generic pitch.\n"
+                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and respond naturally "
+                "based on their intent and the active business configuration, asking at most one relevant follow-up question.\n"
             )
 
         user_content = (
