@@ -41,6 +41,7 @@ def normalize_stt_language(language: Optional[str]) -> str:
 class STTService:
     def __init__(self):
         self.model = None
+        self._http_session = None
 
     def initialize_model(self):
         """Initialize STT engine."""
@@ -126,12 +127,14 @@ class STTService:
                     "smart_format": "true",
                     "punctuate": "true",
                 }
-                res = requests.post(
+                if self._http_session is None:
+                    self._http_session = requests.Session()
+                res = self._http_session.post(
                     "https://api.deepgram.com/v1/listen",
                     headers=headers,
                     params=params,
                     data=audio_bytes,
-                    timeout=5.0
+                    timeout=(2.0, 4.0)
                 )
                 dur_ms = (time.perf_counter() - t0) * 1000.0
                 if res.status_code == 200:

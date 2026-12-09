@@ -16,11 +16,17 @@ class ConversationContext:
     previous_topic: Optional[str] = None
     latest_user_intent: Optional[str] = None
     last_user_message: Optional[str] = None
+    previous_customer_question: Optional[str] = None
     last_ai_response: Optional[str] = None
     conversation_goal: Optional[str] = None  # e.g., "DEMO_SCHEDULING", "PRODUCT_INQUIRY", "GENERAL_INQUIRY"
     workflow_state: Optional[str] = None    # e.g., "WAITING_FOR_CONFIRMATION", "COLLECTING_DETAILS", "IDLE"
     pending_clarification: Optional[str] = None
     is_booking_in_progress: bool = False
+    preferred_language: str = "en"
+    entities: Dict[str, Any] = field(default_factory=lambda: {"products": [], "people": [], "names": []})
+    customer_requirements: List[str] = field(default_factory=list)
+    history: List[Dict[str, Any]] = field(default_factory=list)
+    turn_count: int = 0
     context_source: str = "init"
     context_timestamp: float = field(default_factory=time.time)
 
@@ -33,11 +39,17 @@ class ConversationContext:
             "previous_topic": self.previous_topic,
             "latest_user_intent": self.latest_user_intent,
             "last_user_message": self.last_user_message,
+            "previous_customer_question": self.previous_customer_question,
             "last_ai_response": self.last_ai_response,
             "conversation_goal": self.conversation_goal,
             "workflow_state": self.workflow_state,
             "pending_clarification": self.pending_clarification,
             "is_booking_in_progress": self.is_booking_in_progress,
+            "preferred_language": self.preferred_language,
+            "entities": self.entities,
+            "customer_requirements": list(self.customer_requirements),
+            "history_turn_count": len(self.history),
+            "turn_count": self.turn_count,
             "context_source": self.context_source,
             "context_timestamp": self.context_timestamp,
         }
@@ -50,26 +62,77 @@ class ConversationContextService:
     """
 
     def __init__(self):
-        self._contexts: Dict[str, ConversationContext] = {}
+        self._contexts: Dict[Tuple[int, str, str], ConversationContext] = {}
 
-    def get_context(self, call_id: str, session_id: Optional[str] = None, organization_id: int = 1) -> ConversationContext:
-        """Retrieves or initializes isolated conversation context for a call."""
-        if not call_id:
-            call_id = session_id or "default_call"
-        if call_id not in self._contexts:
-            self._contexts[call_id] = ConversationContext(
-                call_id=call_id,
-                session_id=session_id or call_id,
-                organization_id=organization_id,
-                context_timestamp=time.time(),
-            )
-        return self._contexts[call_id]
+    @staticmethod
+    def _make_key(call_id: str, session_id: Optional[str] = None, organization_id: int = 1) -> Tuple[int, str, str]:
+        cid = str(call_id or session_id or "default_call")
+        sid = str(session_id or cid)
+        oid = int(organization_id or 1)
+        return (oid, cid, sid)
 
-    def clear_context(self, call_id: str):
-        """Cleans up context on call completion to prevent context leaks between calls."""
-        if call_id in self._contexts:
-            del self._contexts[call_id]
-            logger.info(f"[CONTEXT_CLEARED] call_id={call_id}")
+    def get_context(self, call_id: str, session_id: Optional[str] = None, organization_id: Optional[int] = None) -> ConversationContext:
+        """Retrieves or initializes isolated conversation context scoped by organization_id, call_id, and session_id."""
+        cid = str(call_id or session_id or "default_call")
+        sid = str(session_id) if session_id else None
+        oid = int(organization_id) if organization_id is not None else None
+
+        if sid is not None and oid is not None:
+            key = (oid, cid, sid)
+            if key in self._contexts:
+                return self._contexts[key]
+        else:
+            # Exact-call fallback only when session_id or organization_id wasn't supplied, never crossing mismatched values
+            for (k_oid, k_cid, k_sid), ctx in self._contexts.items():
+                if k_cid != cid:
+                    continue
+                if oid is not None and k_oid != oid:
+                    continue
+                if sid is not None and k_sid != sid:
+                    continue
+                return ctx
+
+        eff_oid = oid if oid is not None else 1
+        eff_sid = sid or cid
+        key = (eff_oid, cid, eff_sid)
+        self._contexts[key] = ConversationContext(
+            call_id=cid,
+            session_id=eff_sid,
+            organization_id=eff_oid,
+            context_timestamp=time.time(),
+        )
+        return self._contexts[key]
+
+    def retrieve_context(
+        self,
+        call_id: str,
+        session_id: Optional[str] = None,
+        organization_id: Optional[int] = None,
+        source: str = "response_pipeline",
+    ) -> ConversationContext:
+        """Retrieve latest active context before generating a response and log [CONTEXT_RETRIEVED]."""
+        ctx = self.get_context(call_id, session_id=session_id, organization_id=organization_id)
+        logger.info(
+            f"[CONTEXT_RETRIEVED] call_id={ctx.call_id} session_id={ctx.session_id} "
+            f"active_topic='{ctx.active_topic}' previous_topic='{ctx.previous_topic}' "
+            f"latest_user_intent='{ctx.latest_user_intent}' conversation_goal='{ctx.conversation_goal}' "
+            f"history_turn_count={len(ctx.history)} context_source='{source or ctx.context_source}'"
+        )
+        return ctx
+
+    def clear_context(self, call_id: str, session_id: Optional[str] = None, organization_id: Optional[int] = None):
+        """Cleans up context strictly on call end or deliberate reset to prevent context leaks between calls."""
+        cid = str(call_id or "")
+        to_delete = [
+            k for k in self._contexts
+            if k[1] == cid
+            and (session_id is None or k[2] == str(session_id))
+            and (organization_id is None or k[0] == int(organization_id))
+        ]
+        for k in to_delete:
+            del self._contexts[k]
+        if to_delete:
+            logger.info(f"[CONTEXT_CLEARED] call_id={call_id} cleared_entries={len(to_delete)}")
 
     def get_organization_product_catalog(self, organization_id: int = 1) -> Dict[str, Dict[str, Any]]:
         """
@@ -300,7 +363,7 @@ class ConversationContextService:
         # Explicit topic switch triggers
         switch_indicators = [
             r'\b(?:now\s+)?(?:tell\s+me|explain|what\s+about|switch\s+to|how\s+about)\s+(?:about\s+)?(crm|erp|hrms|payroll|galaxy\s+chat|voice\s+agent|employee\s+activity\s+tracking|project\s+management)\b',
-            r'\b(?:instead\s+of\s+that|leave\s+that|let\'?s\s+talk\s+about|i\s+want\s+to\s+know\s+about)\s+(crm|erp|hrms|payroll|galaxy\s+chat|voice\s+agent|employee\s+activity\s+tracking|project\s+management)\b',
+            r'\b(?:instead\s+of\s+that|leave\s+that|let\'?s\s+talk\s+about|i\s+want\s+to\s+know\s+about|discussing|talking\s+about|interested\s+in)\s+(?:about\s+)?(crm|erp|hrms|payroll|galaxy\s+chat|voice\s+agent|employee\s+activity\s+tracking|project\s+management)\b',
         ]
         for pat in switch_indicators:
             m = re.search(pat, txt_lower, re.IGNORECASE)
@@ -310,16 +373,109 @@ class ConversationContextService:
                 if detected and detected != current_topic:
                     return detected, True
 
-        # Check if utterance mentions a distinct new product
+        # Check if utterance mentions a distinct new product (e.g. "Do you have ERP?", "We are discussing ERP software")
         new_topic = self.detect_topic_from_text(text, organization_id)
         if new_topic and new_topic != current_topic:
-            # Only change if utterance is inquiring about the new topic, not comparing
-            if any(w in txt_lower for w in ["now", "tell me", "what about", "how about", "explain", "features of", "pricing of", "cost of", "switch", "about"]):
-                return new_topic, True
-            if not current_topic:
+            is_comparison = any(w in txt_lower for w in ["compare", "difference between", "versus", " vs "])
+            if not is_comparison:
                 return new_topic, True
 
         return current_topic, False
+
+    def _extract_entities_from_text(self, ctx: ConversationContext, text: str, organization_id: int = 1) -> None:
+        """Extract and retain mentioned products, person names, and requirements without clearing prior entities."""
+        if not text:
+            return
+        txt_lower = text.lower().strip()
+        catalog = self.get_organization_product_catalog(organization_id)
+        prods = ctx.entities.setdefault("products", [])
+        for _, data in catalog.items():
+            matched = any(re.search(pat, txt_lower, re.IGNORECASE) for pat in data.get("patterns", []))
+            if not matched:
+                matched = any(re.search(rf'\b{re.escape(alias)}\b', txt_lower, re.IGNORECASE) for alias in data.get("aliases", []))
+            if matched and data["canonical"] not in prods:
+                prods.append(data["canonical"])
+
+        # Capture person/entity queries like "Do you have Praveen?", "Is Dr. Arun available?"
+        person_m = re.search(
+            r'\b(?:[Dd]o\s+you\s+have|[Ii]s|[Aa]bout|[Ss]peak\s+(?:with|to)|[Tt]alk\s+(?:with|to)|[Mm]eet)\s+(?:[Dd]r\.?\s+)?([A-Z][a-z]{2,20})\b',
+            text.strip(),
+        )
+        if person_m:
+            cand = person_m.group(1).strip()
+            if cand.lower() not in {"any", "some", "more", "that", "this", "there", "here", "demo", "features", "pricing", "custom", "voice", "galaxy", "crm", "erp", "hrms"}:
+                people = ctx.entities.setdefault("people", [])
+                if cand not in people:
+                    people.append(cand)
+
+        if any(w in txt_lower for w in ("product", "products", "service", "services", "solution", "solutions", "features", "pricing", "cost")):
+            if not ctx.conversation_goal:
+                ctx.conversation_goal = "PRODUCT_INQUIRY"
+            if len(text.strip()) >= 6 and text.strip() not in ctx.customer_requirements:
+                ctx.customer_requirements.append(text.strip())
+                if len(ctx.customer_requirements) > 10:
+                    ctx.customer_requirements = ctx.customer_requirements[-10:]
+
+    def resolve_followup_context(
+        self,
+        call_id: str,
+        text: str,
+        session_id: Optional[str] = None,
+        organization_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Resolve short or elliptical follow-up turns (e.g. 'What features are available?', 'What is the pricing?',
+        'Can I get a demo?', 'Do you have Praveen?') against active/previous topic & entities.
+        """
+        ctx = self.get_context(call_id, session_id=session_id, organization_id=organization_id)
+        raw = (text or "").strip()
+        txt_lower = raw.lower()
+        prods_list = ctx.entities.get("products") or []
+        topic = ctx.active_topic or ctx.previous_topic or (
+            prods_list[-1] if len(prods_list) == 1 else None
+        )
+        explicit_in_utterance = self.detect_topic_from_text(raw, ctx.organization_id)
+
+        followup_markers = (
+            "feature", "features", "pricing", "price", "cost", "fee", "rate", "charges",
+            "demo", "trial", "tell me more", "more details", "details", "how much", "how does it",
+            "how it works", "what about", "available", "support", "do you have", "is that", "that",
+            "it", "this", "benefits", "advantage", "விலை", "எவ்வளவு", "விவரம்", "டெமோ", "features", "சொல்லுங்க",
+        )
+        is_short_turn = len(raw.split()) <= 8
+        has_marker = any(m in txt_lower for m in followup_markers)
+        has_prior_ctx = bool(topic or ctx.last_ai_response or ctx.last_user_message or ctx.conversation_goal)
+
+        is_followup = bool(has_prior_ctx and not explicit_in_utterance and (has_marker or is_short_turn))
+        if not is_followup:
+            return {
+                "is_followup": False,
+                "resolved_topic": topic or "",
+                "resolved_context": "",
+                "expanded_rag_query": raw,
+                "confidence": 0.0,
+            }
+
+        anchor = topic or (
+            "Company products and services discussion"
+            if (ctx.conversation_goal == "PRODUCT_INQUIRY" or (ctx.last_ai_response and any(w in ctx.last_ai_response.lower() for w in ("offer", "product", "service", "solution"))))
+            else (ctx.previous_customer_question or ctx.last_user_message or "ongoing conversation")
+        )
+        resolved_context = f"{anchor} | last_ai='{(ctx.last_ai_response or '')[:120]}'"
+        expanded_rag_query = f"{topic} {raw}" if (topic and topic.lower() not in txt_lower) else raw
+        confidence = 0.92 if topic else 0.78
+
+        logger.info(
+            f"[FOLLOWUP_DETECTED] call_id={ctx.call_id} previous_topic='{topic or ctx.previous_topic or ''}' "
+            f"current_question='{raw}' resolved_context='{resolved_context}' confidence={confidence:.2f}"
+        )
+        return {
+            "is_followup": True,
+            "resolved_topic": topic or "",
+            "resolved_context": resolved_context,
+            "expanded_rag_query": expanded_rag_query,
+            "confidence": confidence,
+        }
 
     def process_user_turn(
         self,
@@ -329,24 +485,38 @@ class ConversationContextService:
         organization_id: int = 1,
         session: Optional[Any] = None,
         history: Optional[List[Dict[str, str]]] = None,
+        language: Optional[str] = None,
     ) -> ConversationContext:
         """
         Updates context upon receiving a customer utterance.
-        Preserves active topic on greetings, presence checks, and continuations.
+        Preserves active topic, entities, language, and workflow state; never overwrites valid context with empty/None.
         """
-        ctx = self.get_context(call_id, session_id=getattr(session, "session_id", None) or call_id, organization_id=organization_id)
+        sid = getattr(session, "session_id", None) or getattr(session, "conversation_id", None) or call_id
+        ctx = self.get_context(call_id, session_id=sid, organization_id=organization_id)
         txt_lower = (text or "").lower().strip()
 
-        # Update message and intent
-        ctx.last_user_message = text
-        ctx.latest_user_intent = intent
+        if ctx.last_user_message and ctx.last_user_message.strip() != (text or "").strip():
+            ctx.previous_customer_question = ctx.last_user_message
+        if text and text.strip():
+            ctx.last_user_message = text.strip()
+            if not ctx.history or not (ctx.history[-1].get("role") in ("user", "human") and ctx.history[-1].get("text") == text.strip()):
+                ctx.history.append({"role": "user", "text": text.strip()})
+                ctx.turn_count += 1
+        if intent:
+            ctx.latest_user_intent = intent
+        if language:
+            ctx.preferred_language = language
+        elif session and getattr(session, "conversation_language", None):
+            ctx.preferred_language = getattr(session, "conversation_language")
         ctx.context_timestamp = time.time()
+
+        self._extract_entities_from_text(ctx, text, organization_id)
 
         # 1. Check for demo / scheduling markers in user text
         demo_triggers = [
             "schedule a demo", "schedule the demo", "schedule demo", "how to schedule the demo",
-            "how to schedule demo", "book a demo", "book demo", "want a demo", "available for a demo",
-            "available for demo", "available today", "available tomorrow"
+            "how to schedule demo", "book a demo", "book demo", "want a demo", "get a demo",
+            "can i get a demo", "available for a demo", "available for demo", "available today", "available tomorrow"
         ]
         if any(d in txt_lower for d in demo_triggers):
             ctx.conversation_goal = "DEMO_SCHEDULING"
@@ -357,7 +527,7 @@ class ConversationContextService:
 
         # 2. Check topic change
         new_topic, is_changed = self.detect_topic_change(text, ctx.active_topic, organization_id)
-        if is_changed:
+        if is_changed and new_topic:
             self.log_topic_change(ctx.active_topic, new_topic, trigger=text)
             ctx.previous_topic = ctx.active_topic
             ctx.active_topic = new_topic
@@ -368,6 +538,10 @@ class ConversationContextService:
             if initial_topic:
                 ctx.active_topic = initial_topic
                 ctx.context_source = "user_initial_mention"
+            elif (intent or "").lower() in ("product_information", "product_inquiry"):
+                ctx.active_topic = "product_information"
+                ctx.conversation_goal = "PRODUCT_INQUIRY"
+                ctx.context_source = "intent_product_inquiry"
             elif history:
                 # Check recent user turns in history (do NOT scan menu listings)
                 for h in reversed(history):
@@ -379,7 +553,7 @@ class ConversationContextService:
                             ctx.context_source = "user_history_mention"
                             break
 
-        # Sync with BookingSession if present
+        # Sync with BookingSession if present (never reset non-IDLE workflow_state back to IDLE)
         if session:
             if ctx.active_topic:
                 session.current_topic = ctx.active_topic
@@ -388,7 +562,9 @@ class ConversationContextService:
                 if not getattr(session, "service", None) or session.service in ("Product Demo", "None", None):
                     session.service = ctx.active_topic
                     session.booking_data["service"] = ctx.active_topic
-            ctx.workflow_state = getattr(session, "state", "IDLE")
+            sess_state = getattr(session, "state", None)
+            if sess_state and (sess_state != "IDLE" or not ctx.workflow_state):
+                ctx.workflow_state = sess_state
 
         self.log_active_context(ctx)
         return ctx
@@ -398,26 +574,48 @@ class ConversationContextService:
         call_id: str,
         response_text: str,
         session: Optional[Any] = None,
+        turn_id: Optional[Any] = None,
+        customer_transcript: Optional[str] = None,
+        intent: Optional[str] = None,
+        organization_id: Optional[int] = None,
     ) -> ConversationContext:
         """
         Updates context after AI generates a response.
-        Detects AI recommendations, pending questions, and demo scheduling progression.
+        Persists turn history, detects AI recommendations, pending questions, and logs [CONTEXT_UPDATED].
         """
-        ctx = self.get_context(call_id, session_id=getattr(session, "session_id", None) or call_id)
-        ctx.last_ai_response = response_text
+        sid = getattr(session, "session_id", None) or getattr(session, "conversation_id", None) or call_id
+        oid = organization_id if organization_id is not None else getattr(session, "organization_id", None)
+        ctx = self.get_context(call_id, session_id=sid, organization_id=oid)
+        if response_text and response_text.strip():
+            clean_resp = response_text.strip()
+            _is_fallback_apology = (
+                "not available in our active records" in clean_resp.lower()
+                or "brief delay" in clean_resp.lower()
+            )
+            if not _is_fallback_apology:
+                ctx.last_ai_response = clean_resp
+                if not ctx.history or not (ctx.history[-1].get("role") in ("model", "assistant") and ctx.history[-1].get("text") == clean_resp):
+                    ctx.history.append({"role": "model", "text": clean_resp})
+                    ctx.turn_count += 1
+        if customer_transcript and not ctx.last_user_message:
+            ctx.last_user_message = customer_transcript
+        if intent:
+            ctx.latest_user_intent = intent
         ctx.context_timestamp = time.time()
         resp_lower = (response_text or "").lower().strip()
 
         # If AI specifically recommended a single product, and active_topic is not yet locked or customer asked for recommendation
         ai_rec = self.detect_topic_from_ai_response(response_text, ctx.organization_id)
         if ai_rec and (not ctx.active_topic or ctx.active_topic != ai_rec):
-            # Check if customer previously asked for recommendation
             cust_asked_rec = ctx.last_user_message and any(k in ctx.last_user_message.lower() for k in ["recommend", "suggest", "which product", "what product", "check my employees", "activity"])
             if cust_asked_rec or not ctx.active_topic:
                 self.log_topic_change(ctx.active_topic, ai_rec, trigger=f"ai_recommendation: {response_text[:80]}")
                 ctx.previous_topic = ctx.active_topic
                 ctx.active_topic = ai_rec
                 ctx.context_source = "ai_recommendation"
+
+        # Capture any listed products in catalog even on multi-product overview responses
+        self._extract_entities_from_text(ctx, response_text, ctx.organization_id)
 
         # Check if AI is scheduling a demo or confirming appointment
         demo_indicators = [
@@ -432,22 +630,29 @@ class ConversationContextService:
                 session.booking_consent = True
 
         # Extract pending question/clarification
-        if "?" in response_text:
+        if "?" in (response_text or ""):
             sentences = [s.strip() for s in re.split(r'[.!?]', response_text) if s.strip()]
-            if sentences and "?" in response_text:
-                for s in reversed(sentences):
-                    if len(s) > 10:
-                        ctx.pending_clarification = s
-                        break
+            for s in reversed(sentences):
+                if len(s) > 10:
+                    ctx.pending_clarification = s
+                    break
 
         if session:
             if ctx.active_topic:
                 session.current_topic = ctx.active_topic
                 session.booking_data["current_topic"] = ctx.active_topic
                 session.booking_data["last_discussed_product"] = ctx.active_topic
-            ctx.workflow_state = getattr(session, "state", "IDLE")
+            sess_state = getattr(session, "state", None)
+            if sess_state and (sess_state != "IDLE" or not ctx.workflow_state):
+                ctx.workflow_state = sess_state
 
         self.log_active_context(ctx)
+        logger.info(
+            f"[CONTEXT_UPDATED] call_id={ctx.call_id} turn_id={turn_id or ctx.turn_count} "
+            f"customer_transcript='{(customer_transcript or ctx.last_user_message or '')[:120]}' "
+            f"AI_response='{(response_text or '')[:120]}' "
+            f"active_topic='{ctx.active_topic}' latest_intent='{ctx.latest_user_intent}'"
+        )
         return ctx
 
     def generate_presence_reassurance_response(
@@ -457,13 +662,17 @@ class ConversationContextService:
         repeat_count: int = 1,
         organization_name: str = "Aminoid AI",
         language: str = "en",
+        session_id: Optional[str] = None,
+        organization_id: Optional[int] = None,
     ) -> str:
         """
         Generates contextually accurate presence reassurance or recall response.
-        NEVER outputs an unrelated product (like CRM Platform) when discussing Employee Activity Tracking.
+        Continues from the active/previous topic or product discussion without restarting the call.
         """
-        ctx = self.get_context(call_id)
-        topic = ctx.active_topic
+        ctx = self.get_context(call_id, session_id=session_id, organization_id=organization_id)
+        topic = ctx.active_topic or ctx.previous_topic
+        if not topic and ctx.entities.get("products"):
+            topic = ", ".join(ctx.entities["products"][:3]) if len(ctx.entities["products"]) > 1 else ctx.entities["products"][0]
         is_demo = ctx.is_booking_in_progress or ctx.conversation_goal == "DEMO_SCHEDULING"
         txt_lower = (caller_text or "").lower().strip()
 
@@ -477,6 +686,8 @@ class ConversationContextService:
                 if is_demo:
                     return f"ஆமா, நான் இங்கதான் இருக்கேன்! நாம {topic} demo பத்தி பேசிட்டு இருந்தோம். உங்களுக்கு என்ன விவரம் வேணும்?"
                 return f"ஆமா, நான் இங்கதான் இருக்கேன்! நாம {topic} பத்தி பேசிட்டு இருந்தோம். உங்களுக்கு என்ன விவரம் வேணும்?"
+            if ctx.last_user_message or ctx.history:
+                return "ஆமா, நான் கேட்டுட்டு இருக்கேன்! நம்ம பேச்சுல இருந்து தொடர்ந்து சொல்லுங்க."
             return "வணக்கம்! நான் இங்கதான் இருக்கேன். சொல்லுங்க, உங்களுக்கு என்ன உதவி வேணும்?"
 
         # English responses
@@ -485,6 +696,8 @@ class ConversationContextService:
                 if is_demo:
                     return f"We were discussing our {topic} solution and your demo scheduling. How would you like to proceed?"
                 return f"We were discussing {topic}. What would you like to know?"
+            if ctx.conversation_goal == "PRODUCT_INQUIRY":
+                return f"We were discussing {organization_name}'s products and solutions. Which one would you like to explore?"
             return f"We were discussing how {organization_name} can assist your business. What would you like to explore?"
 
         if topic:
@@ -499,10 +712,15 @@ class ConversationContextService:
                 else:
                     return f"I'm still here with you. Would you like to continue discussing {topic}?"
 
-        # Fallback when no topic has been discussed yet
+        if ctx.conversation_goal == "PRODUCT_INQUIRY" or ctx.last_user_message:
+            if repeat_count == 1:
+                return "Yes, I'm right here and listening! Please go ahead with your question."
+            return "I'm still here with you. Please go ahead."
+
+        # Fallback only when no prior turn or topic has occurred
         if repeat_count == 1:
-            return "Yes, I'm right here! How may I assist you with our services today?"
-        return "I'm still here with you. How can I assist you?"
+            return "Yes, I'm right here! How can I help?"
+        return "I'm still here with you. Please go ahead."
 
     # ── Targeted Structured Logging (Section 11) ───────────────────
 

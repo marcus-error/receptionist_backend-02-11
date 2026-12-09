@@ -2,11 +2,18 @@ import json
 import base64
 import logging
 import asyncio
+import io
+import wave
 import time
 import hashlib
 import re
 import uuid
 from typing import List, Optional, Dict, Any
+
+try:
+    import audioop
+except ImportError:
+    audioop = None
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -37,6 +44,57 @@ FAST_PATH_INTENTS = {
 
 # How long (ms) to wait before playing a 'please hold' TTS during slow backend ops
 _SLOW_FETCH_THRESHOLD_MS: float = 700.0
+
+
+async def _emit_monitor_audio(
+    websocket: WebSocket,
+    audio_bytes: bytes,
+    session_id: str,
+    turn_id: str = "",
+    message_id: str = "",
+    text: str = "",
+    chunk_index: int = 0,
+    is_chunk: bool = False,
+) -> bool:
+    """Shared monitor audio delivery path: validate, WAV-encode u-law if needed, and emit over /ws/voice."""
+    if not audio_bytes or len(audio_bytes) <= 100:
+        return False
+    try:
+        mon_bytes, mon_mime, mon_codec, mon_sr = _encode_monitor_audio_for_browser(audio_bytes)
+        b64 = base64.b64encode(mon_bytes).decode("utf-8")
+        logger.info(
+            f"[MONITOR_AUDIO_GENERATED] session_id={session_id} turn_id={turn_id} "
+            f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+            f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+        )
+        await websocket.send_json({"type": "state", "state": "AI_SPEAKING"})
+        await websocket.send_json({
+            "type": "audio_chunk" if is_chunk else "audio",
+            "audio": b64,
+            "mime_type": mon_mime,
+            "codec": mon_codec,
+            "sample_rate": mon_sr,
+            "byte_count": len(mon_bytes),
+            "chunk_index": chunk_index,
+            "is_first": (chunk_index == 0),
+            "text": text,
+            "turn_id": turn_id,
+            "message_id": message_id,
+            "conversation_id": session_id,
+        })
+        logger.info(
+            f"[MONITOR_AUDIO_EMITTED] session_id={session_id} turn_id={turn_id} "
+            f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+            f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+        )
+        return True
+    except Exception as exc:
+        logger.error(
+            f"[MONITOR_AUDIO_EMIT_ERROR] session_id={session_id} turn_id={turn_id} "
+            f"message_id={message_id} chunk_index={chunk_index} error={exc}",
+            exc_info=True,
+        )
+        return False
 
 
 async def _handle_post_response_state(websocket: WebSocket, booking_session, session_id: str, current_lang: str, recent_ai_utterances: list):
@@ -80,11 +138,12 @@ async def _handle_post_response_state(websocket: WebSocket, booking_session, ses
         })
         audio_response = await tts_service.synthesize_stream_chunk_async(auto_response, language=current_lang)
         if audio_response and len(audio_response) > 100:
-            audio_base64 = base64.b64encode(audio_response).decode('utf-8')
-            await websocket.send_json({
-                "type": "audio",
-                "audio": audio_base64
-            })
+            await _emit_monitor_audio(
+                websocket, audio_response, session_id,
+                turn_id=f"auto_{int(time.time()*1000)}",
+                message_id=f"msg_auto_{int(time.time()*1000)}",
+                text=auto_response, chunk_index=0, is_chunk=False,
+            )
         _log_turn(session_id, "[AUTO_ACTION]", auto_response, booking_session.current_intent, booking_session)
 
         # Follow-up evaluation after auto execution
@@ -234,6 +293,30 @@ def _authenticate_ws_token(token: Optional[str], query_org_id: Optional[str] = N
     return None
 
 
+def _encode_monitor_audio_for_browser(audio_bytes: bytes) -> tuple[bytes, str, str, int]:
+    """
+    Convert raw 8kHz u-law TTS output to browser-playable 16-bit PCM WAV for monitor playback,
+    while preserving WAV/MP3 payloads untouched. Does not alter SIP/RTP audio paths.
+    Returns (encoded_bytes, mime_type, codec, sample_rate).
+    """
+    if not audio_bytes:
+        return b"", "audio/wav", "pcm_s16le", 8000
+    if audio_bytes[:4] == b"RIFF":
+        return audio_bytes, "audio/wav", "pcm_s16le", 8000
+    if audio_bytes[:3] == b"ID3" or (len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0):
+        return audio_bytes, "audio/mpeg", "mp3", 24000
+    if audioop is not None:
+        pcm16 = audioop.ulaw2lin(audio_bytes, 2)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(pcm16)
+        return buf.getvalue(), "audio/wav", "pcm_s16le", 8000
+    return audio_bytes, "audio/basic", "ulaw", 8000
+
+
 def _resolve_and_validate_active_doc(org_id: Optional[int]) -> tuple[Optional[KnowledgeDocument], Optional[dict]]:
     """
     Fetches the currently active, indexed RAG document for an organization from the database.
@@ -251,6 +334,17 @@ def _resolve_and_validate_active_doc(org_id: Optional[int]) -> tuple[Optional[Kn
         if not doc:
             return None, None
         script_meta = rag_service.get_active_script_metadata(org_id, document_id=str(doc.id), scope="inbound")
+        s_ver = (script_meta or {}).get("script_version") or str(getattr(doc, "updated_at", "") or "1")
+        logger.info(
+            f"[ACTIVE_SCRIPT_RESOLVED] organization_id={org_id} document_id={doc.id} "
+            f"title='{doc.title}' business_type={(script_meta or {}).get('business_type', 'GENERAL')}"
+        )
+        logger.info(
+            f"[ACTIVE_SCRIPT_VERSION] organization_id={org_id} document_id={doc.id} script_version={s_ver}"
+        )
+        logger.info(
+            f"[ACTIVE_KB_RESOLVED] organization_id={org_id} document_id={doc.id} status={doc.status}"
+        )
         return doc, script_meta
     except Exception as e:
         logger.error(f"[VOICE WS] Error resolving active document for org {org_id}: {e}")
@@ -798,16 +892,11 @@ async def voice_endpoint(websocket: WebSocket):
                                     "is_final": True
                                 })
                                 audio_response = await tts_service.synthesize_speech_async(clean_markdown_for_voice(opening_greeting), language=booking_session.conversation_language or "en")
-                                if audio_response and len(audio_response) > 100:
-                                    audio_base64 = base64.b64encode(audio_response).decode('utf-8')
-                                    await websocket.send_json({
-                                        "type": "audio",
-                                        "audio": audio_base64,
-                                        "text": opening_greeting,
-                                        "turn_id": greeting_turn_id,
-                                        "message_id": greeting_msg_id,
-                                        "conversation_id": session_id
-                                    })
+                                await _emit_monitor_audio(
+                                    websocket, audio_response, session_id,
+                                    turn_id=greeting_turn_id, message_id=greeting_msg_id,
+                                    text=opening_greeting, chunk_index=0, is_chunk=False,
+                                )
                                 turn_tracker.record_turn(greeting_turn_id, greeting_msg_id, "[CALL_START]", opening_greeting)
                                 _log_turn(session_id, "[CALL_START]", opening_greeting, "greeting", booking_session)
                                 await _handle_post_response_state(websocket, booking_session, session_id, booking_session.conversation_language or "en", recent_ai_utterances)
@@ -1005,15 +1094,11 @@ async def voice_endpoint(websocket: WebSocket):
                     })
 
                     audio_response = await tts_service.synthesize_stream_chunk_async(lang_resp, language=current_lang)
-                    if audio_response and len(audio_response) > 100:
-                        audio_base64 = base64.b64encode(audio_response).decode('utf-8')
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": audio_base64,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                    await _emit_monitor_audio(
+                        websocket, audio_response, session_id,
+                        turn_id=turn_id, message_id=message_id,
+                        text=lang_resp, chunk_index=0, is_chunk=False,
+                    )
 
                     turn_tracker.record_turn(turn_id, message_id, transcription, lang_resp)
                     _log_turn(session_id, transcription, lang_resp, "LANGUAGE_SWITCH", booking_session)
@@ -1097,15 +1182,11 @@ async def voice_endpoint(websocket: WebSocket):
                         "is_final": True
                     })
                     handoff_audio = await tts_service.synthesize_speech_async(clean_markdown_for_voice(handoff_msg), language=current_lang)
-                    if handoff_audio and len(handoff_audio) > 100:
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": base64.b64encode(handoff_audio).decode('utf-8'),
-                            "text": handoff_msg,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                    await _emit_monitor_audio(
+                        websocket, handoff_audio, session_id,
+                        turn_id=turn_id, message_id=message_id,
+                        text=handoff_msg, chunk_index=0, is_chunk=False,
+                    )
                     turn_tracker.record_turn(turn_id, message_id, transcription, handoff_msg)
                     _log_turn(session_id, transcription, handoff_msg, "transfer request", booking_session)
                     await _handle_post_response_state(websocket, booking_session, session_id, current_lang, recent_ai_utterances)
@@ -1132,15 +1213,11 @@ async def voice_endpoint(websocket: WebSocket):
                         "is_final": True
                     })
                     cb_audio = await tts_service.synthesize_speech_async(clean_markdown_for_voice(cb_msg), language=current_lang)
-                    if cb_audio and len(cb_audio) > 100:
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": base64.b64encode(cb_audio).decode('utf-8'),
-                            "text": cb_msg,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                    await _emit_monitor_audio(
+                        websocket, cb_audio, session_id,
+                        turn_id=turn_id, message_id=message_id,
+                        text=cb_msg, chunk_index=0, is_chunk=False,
+                    )
                     turn_tracker.record_turn(turn_id, message_id, transcription, cb_msg)
                     _log_turn(session_id, transcription, cb_msg, "callback", booking_session)
                     await _handle_post_response_state(websocket, booking_session, session_id, current_lang, recent_ai_utterances)
@@ -1171,15 +1248,11 @@ async def voice_endpoint(websocket: WebSocket):
                         "is_final": True
                     })
                     cancel_audio = await tts_service.synthesize_speech_async(clean_markdown_for_voice(cancel_msg), language=current_lang)
-                    if cancel_audio and len(cancel_audio) > 100:
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": base64.b64encode(cancel_audio).decode('utf-8'),
-                            "text": cancel_msg,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                    await _emit_monitor_audio(
+                        websocket, cancel_audio, session_id,
+                        turn_id=turn_id, message_id=message_id,
+                        text=cancel_msg, chunk_index=0, is_chunk=False,
+                    )
                     turn_tracker.record_turn(turn_id, message_id, transcription, cancel_msg)
                     _log_turn(session_id, transcription, cancel_msg, "appointment_cancellation", booking_session)
                     await _handle_post_response_state(websocket, booking_session, session_id, current_lang, recent_ai_utterances)
@@ -1214,15 +1287,11 @@ async def voice_endpoint(websocket: WebSocket):
                         "is_final": True
                     })
                     resched_audio = await tts_service.synthesize_speech_async(clean_markdown_for_voice(reschedule_msg), language=current_lang)
-                    if resched_audio and len(resched_audio) > 100:
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": base64.b64encode(resched_audio).decode('utf-8'),
-                            "text": reschedule_msg,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                    await _emit_monitor_audio(
+                        websocket, resched_audio, session_id,
+                        turn_id=turn_id, message_id=message_id,
+                        text=reschedule_msg, chunk_index=0, is_chunk=False,
+                    )
                     turn_tracker.record_turn(turn_id, message_id, transcription, reschedule_msg)
                     _log_turn(session_id, transcription, reschedule_msg, "appointment_rescheduling", booking_session)
                     await _handle_post_response_state(websocket, booking_session, session_id, current_lang, recent_ai_utterances)
@@ -1260,15 +1329,11 @@ async def voice_endpoint(websocket: WebSocket):
                     audio_response = await tts_service.synthesize_speech_async(clean_markdown_for_voice(fast_rule_answer), language=current_lang)
                     if audio_response and len(audio_response) > 100:
                         tracker.mark("first_audio_at")
-                        audio_base64 = base64.b64encode(audio_response).decode('utf-8')
-                        await websocket.send_json({
-                            "type": "audio",
-                            "audio": audio_base64,
-                            "text": fast_rule_answer,
-                            "turn_id": turn_id,
-                            "message_id": message_id,
-                            "conversation_id": session_id
-                        })
+                        await _emit_monitor_audio(
+                            websocket, audio_response, session_id,
+                            turn_id=turn_id, message_id=message_id,
+                            text=fast_rule_answer, chunk_index=0, is_chunk=False,
+                        )
                     tracker.record("tts_total", (time.perf_counter() - t_tts_start) * 1000.0)
                     tracker.mark("tts_completed_at")
 
@@ -1325,15 +1390,11 @@ async def voice_endpoint(websocket: WebSocket):
                         audio_response = await tts_service.synthesize_speech_async(clean_markdown_for_voice(response_text), language=current_lang)
                         if audio_response and len(audio_response) > 100:
                             tracker.mark("first_audio_at")
-                            audio_base64 = base64.b64encode(audio_response).decode('utf-8')
-                            await websocket.send_json({
-                                "type": "audio",
-                                "audio": audio_base64,
-                                "text": response_text,
-                                "turn_id": turn_id,
-                                "message_id": message_id,
-                                "conversation_id": session_id
-                            })
+                            await _emit_monitor_audio(
+                                websocket, audio_response, session_id,
+                                turn_id=turn_id, message_id=message_id,
+                                text=response_text, chunk_index=0, is_chunk=False,
+                            )
                     except Exception as e:
                         logger.error(f"Booking state TTS generation failed: {e}")
 
@@ -1388,6 +1449,12 @@ async def voice_endpoint(websocket: WebSocket):
                         # SQLite section direct extraction fallback
                         if not context and current_doc_id:
                             context = _extract_direct_sqlite_section(current_doc_id, contextualized_query, org_id)
+
+                        logger.info(
+                            f"[ACTIVE_SCRIPT_CONTEXT_INJECTED] session_id={session_id} organization_id={org_id} "
+                            f"document_id={current_doc_id or 'none'} context_chars={len(context or '')} "
+                            f"injected={bool(context)}"
+                        )
 
                         doc_title_to_send = active_doc_title
                         if current_doc_id and org_id is not None:
@@ -1507,7 +1574,8 @@ async def voice_endpoint(websocket: WebSocket):
                                             audio_chunk = await tts_service.synthesize_speech_async(clean_voice_sent, language=current_lang)
 
                                         if audio_chunk and len(audio_chunk) > 100:
-                                            chunk_b64 = base64.b64encode(audio_chunk).decode('utf-8')
+                                            mon_bytes, mon_mime, mon_codec, mon_sr = _encode_monitor_audio_for_browser(audio_chunk)
+                                            chunk_b64 = base64.b64encode(mon_bytes).decode('utf-8')
                                             first_audio_ms = (time.perf_counter() - t_llm_start) * 1000.0
                                             if not first_audio_recorded:
                                                 tracker.record("tts_first_audio_ms", first_audio_ms)
@@ -1515,15 +1583,24 @@ async def voice_endpoint(websocket: WebSocket):
                                                 first_audio_recorded = True
 
                                             logger.info(
+                                                f"[MONITOR_AUDIO_GENERATED] session_id={session_id} turn_id={turn_id} "
+                                                f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+                                                f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                            )
+                                            logger.info(
                                                 f"[TEST_TTS_PLAYBACK] session_id={session_id} chunk_index={chunk_index} "
                                                 f"first_audio_ms={first_audio_ms:.1f} tts_ms={(time.perf_counter() - t_tts_c_start)*1000:.1f} "
-                                                f"audio_bytes={len(audio_chunk)} text='{clean_voice_sent[:50]}...'"
+                                                f"audio_bytes={len(mon_bytes)} mime={mon_mime} text='{clean_voice_sent[:50]}...'"
                                             )
 
                                             await websocket.send_json({"type": "state", "state": "AI_SPEAKING"})
                                             await websocket.send_json({
                                                 "type": "audio_chunk",
                                                 "audio": chunk_b64,
+                                                "mime_type": mon_mime,
+                                                "codec": mon_codec,
+                                                "sample_rate": mon_sr,
+                                                "byte_count": len(mon_bytes),
                                                 "text": sentence,
                                                 "chunk_index": chunk_index,
                                                 "is_first": (chunk_index == 0),
@@ -1531,6 +1608,11 @@ async def voice_endpoint(websocket: WebSocket):
                                                 "message_id": message_id,
                                                 "conversation_id": session_id
                                             })
+                                            logger.info(
+                                                f"[MONITOR_AUDIO_EMITTED] session_id={session_id} turn_id={turn_id} "
+                                                f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+                                                f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                            )
                                             chunk_index += 1
                                     except Exception as tts_err:
                                         logger.warning(f"[VOICE STREAMING TTS] Chunk {chunk_index} synthesis failed: {tts_err}")
@@ -1549,7 +1631,8 @@ async def voice_endpoint(websocket: WebSocket):
                                 audio_chunk = await tts_service.synthesize_speech_async(remaining_clean, language=current_lang)
 
                             if audio_chunk and len(audio_chunk) > 100:
-                                chunk_b64 = base64.b64encode(audio_chunk).decode('utf-8')
+                                mon_bytes, mon_mime, mon_codec, mon_sr = _encode_monitor_audio_for_browser(audio_chunk)
+                                chunk_b64 = base64.b64encode(mon_bytes).decode('utf-8')
                                 first_audio_ms = (time.perf_counter() - t_llm_start) * 1000.0
                                 if not first_audio_recorded:
                                     tracker.record("tts_first_audio_ms", first_audio_ms)
@@ -1557,15 +1640,24 @@ async def voice_endpoint(websocket: WebSocket):
                                     first_audio_recorded = True
 
                                 logger.info(
+                                    f"[MONITOR_AUDIO_GENERATED] session_id={session_id} turn_id={turn_id} "
+                                    f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+                                    f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                )
+                                logger.info(
                                     f"[TEST_TTS_PLAYBACK] session_id={session_id} chunk_index={chunk_index} (final) "
                                     f"first_audio_ms={first_audio_ms:.1f} tts_ms={(time.perf_counter() - t_tts_c_start)*1000:.1f} "
-                                    f"audio_bytes={len(audio_chunk)} text='{remaining_clean[:50]}...'"
+                                    f"audio_bytes={len(mon_bytes)} mime={mon_mime} text='{remaining_clean[:50]}...'"
                                 )
 
                                 await websocket.send_json({"type": "state", "state": "AI_SPEAKING"})
                                 await websocket.send_json({
                                     "type": "audio_chunk",
                                     "audio": chunk_b64,
+                                    "mime_type": mon_mime,
+                                    "codec": mon_codec,
+                                    "sample_rate": mon_sr,
+                                    "byte_count": len(mon_bytes),
                                     "text": sentence_buffer.strip(),
                                     "chunk_index": chunk_index,
                                     "is_first": (chunk_index == 0),
@@ -1573,6 +1665,11 @@ async def voice_endpoint(websocket: WebSocket):
                                     "message_id": message_id,
                                     "conversation_id": session_id
                                 })
+                                logger.info(
+                                    f"[MONITOR_AUDIO_EMITTED] session_id={session_id} turn_id={turn_id} "
+                                    f"message_id={message_id} chunk_index={chunk_index} codec={mon_codec} "
+                                    f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                )
                                 chunk_index += 1
                         except Exception as tts_err:
                             logger.warning(f"[VOICE STREAMING TTS] Final chunk synthesis failed: {tts_err}")
@@ -1631,16 +1728,32 @@ async def voice_endpoint(websocket: WebSocket):
                                 audio_resp = await tts_service.synthesize_speech_async(clean_voice_text, language=current_lang)
 
                             if audio_resp and len(audio_resp) > 100:
-                                audio_b64 = base64.b64encode(audio_resp).decode('utf-8')
+                                mon_bytes, mon_mime, mon_codec, mon_sr = _encode_monitor_audio_for_browser(audio_resp)
+                                audio_b64 = base64.b64encode(mon_bytes).decode('utf-8')
+                                logger.info(
+                                    f"[MONITOR_AUDIO_GENERATED] session_id={session_id} turn_id={turn_id} "
+                                    f"message_id={message_id} chunk_index=0 codec={mon_codec} "
+                                    f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                )
                                 await websocket.send_json({"type": "state", "state": "AI_SPEAKING"})
                                 await websocket.send_json({
                                     "type": "audio",
                                     "audio": audio_b64,
+                                    "mime_type": mon_mime,
+                                    "codec": mon_codec,
+                                    "sample_rate": mon_sr,
+                                    "byte_count": len(mon_bytes),
+                                    "chunk_index": 0,
                                     "text": response_text,
                                     "turn_id": turn_id,
                                     "message_id": message_id,
                                     "conversation_id": session_id
                                 })
+                                logger.info(
+                                    f"[MONITOR_AUDIO_EMITTED] session_id={session_id} turn_id={turn_id} "
+                                    f"message_id={message_id} chunk_index=0 codec={mon_codec} "
+                                    f"sample_rate={mon_sr} mime_type={mon_mime} byte_count={len(mon_bytes)}"
+                                )
                         except Exception as e:
                             logger.error(f"Voice fallback TTS synthesis failed: {e}")
 

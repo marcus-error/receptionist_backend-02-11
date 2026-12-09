@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 import websockets
 
 from src.config.env import settings
@@ -81,8 +81,8 @@ class DeepgramStreamingSession:
         self.keywords = keywords or []
         self.model = model or getattr(settings, "DEEPGRAM_MODEL", "nova-3") or "nova-3"
         self.language = normalize_deepgram_language(language or getattr(settings, "DEEPGRAM_LANGUAGE", "en") or "en")
-        raw_endpointing = endpointing_ms if endpointing_ms is not None else (getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 250) or 250)
-        self.endpointing_ms = max(200, min(500, int(raw_endpointing)))
+        raw_endpointing = endpointing_ms if endpointing_ms is not None else (getattr(settings, "DEEPGRAM_ENDPOINTING_MS", 300) or 300)
+        self.endpointing_ms = max(150, min(800, int(raw_endpointing)))
         raw_u_end = utterance_end_ms if utterance_end_ms is not None else (getattr(settings, "DEEPGRAM_UTTERANCE_END_MS", 1000) or 1000)
         # Deepgram Streaming API strictly requires utterance_end_ms >= 1000 ms (rejects < 1000 with HTTP 400);
         # sub-second turn endpointing is handled by endpointing_ms (250 ms).
@@ -108,18 +108,119 @@ class DeepgramStreamingSession:
         self._current_turn_transcript = ""
         self._accumulated_finals: list = []
         self._last_partial_text = ""
+        self._last_partial_time = 0.0
         self._turn_finalized = False
         self._debounce_task: Optional[asyncio.Task] = None
         self._last_final_text = ""
         self._last_final_time = 0.0
+        self._recent_final_text = ""
+        self._recent_final_time = 0.0
         self._processed_final_utt_ids: set = set()
+        self._utterance_states: Dict[str, str] = {}
         self._last_detected_language = self.language
         self._last_turn_confidence = 1.0
+        self._current_partial_count: int = 0
+        self._incomplete_hold_count: int = 0
+        self._fallback_active: bool = False
+        self._last_audio_sent_time = time.monotonic()
 
         logger.info(
             f"[DEEPGRAM_SESSION_INITIALIZED] call_id={self.call_id} model={self.model} "
             f"language={self.language} sample_rate={self.sample_rate} endpointing={self.endpointing_ms}ms"
         )
+
+    def _set_utt_state(self, utt_id: str, state: str) -> None:
+        self._utterance_states[utt_id] = state
+        if len(self._utterance_states) > 250:
+            oldest = next(iter(self._utterance_states))
+            if oldest != self._current_utt_id:
+                self._utterance_states.pop(oldest, None)
+
+    @staticmethod
+    def _is_complete_conversational_question(txt: str) -> bool:
+        """
+        Return True for valid complete conversational questions (e.g. 'Did you catch that?',
+        'You are calling from?', 'Where are you calling from?', 'Who are you calling for?').
+        """
+        cleaned = (txt or "").strip()
+        if not cleaned:
+            return False
+        has_qmark = cleaned.endswith("?")
+        low = re.sub(r'[.!?,]+$', '', cleaned.lower()).strip()
+        words = low.split()
+        if len(words) < 2:
+            return False
+
+        # Explicit incomplete prompts that look like requests for continuation
+        if " ".join(words[-3:]) in {"tell me about", "please tell me"} or " ".join(words[-2:]) in {"please tell", "tell about"}:
+            return False
+
+        if has_qmark:
+            return True
+
+        if len(words) < 3:
+            return False
+
+        wh_starters = {"who", "what", "where", "when", "why", "which", "how", "whose", "whom"}
+        stranded_preps = {"from", "for", "with", "to", "at", "in", "on", "about", "by"}
+
+        if words[0] in wh_starters and words[-1] in stranded_preps:
+            return True
+        if words[-1] in stranded_preps and (
+            " ".join(words[:2]) in {"you are", "are you", "may i", "can i", "could you", "would you"}
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_incomplete_trailing_clause(txt: str) -> bool:
+        """Detect dangling incomplete clauses ('So this is', 'Yeah. Please tell', 'book the', 'Can you please')."""
+        cleaned = (txt or "").strip()
+        if not cleaned:
+            return False
+        if "@" in cleaned or len(re.sub(r'\D', '', cleaned)) >= 7:
+            return False
+        if DeepgramStreamingSession._is_complete_conversational_question(cleaned):
+            return False
+        low = re.sub(r'[.!?,]+$', '', cleaned.lower()).strip()
+        words = low.split()
+        raw_words = re.sub(r'[.!?,]+$', '', cleaned).strip().split()
+        if not words:
+            return False
+        # Preserve uppercase single-letter identifiers/labels (e.g. 'Hello from A', 'Plan A')
+        if words[-1] == "a" and raw_words and raw_words[-1] == "A":
+            return False
+        if words[-1] in {"the", "a", "an", "to", "for", "of", "in", "on", "at", "with", "from", "about", "my", "your", "our", "and", "or", "if", "that", "which", "is", "are"}:
+            return True
+        if len(words) >= 2 and " ".join(words[-2:]) in {
+            "are you", "can you", "could you", "would you", "will you",
+            "want to", "like to", "need to", "tell me", "please tell",
+            "you please", "i want", "this is", "so this"
+        }:
+            return True
+        return False
+
+    @staticmethod
+    def _is_non_meaningful_fragment(txt: str, confidence: float = 1.0, duration_s: float = 1.0) -> bool:
+        """
+        Return True only for genuinely incomplete noise fragments ('So this is', 'Yeah. Please tell')
+        while ALWAYS preserving short meaningful answers ('Yes', 'No', 'Okay', names).
+        """
+        cleaned = (txt or "").strip()
+        if not cleaned:
+            return True
+        low = re.sub(r'[.!?,]+$', '', cleaned.lower()).strip()
+        words = low.split()
+        if not words:
+            return True
+        valid_short = {"yes", "yeah", "yep", "no", "nope", "okay", "ok", "sure", "hello", "hi", "hey", "bye", "thanks", "thank", "good", "fine", "today", "tomorrow"}
+        if words[0] in valid_short and len(words) == 1:
+            return False
+        if DeepgramStreamingSession._is_incomplete_trailing_clause(cleaned) and len(words) <= 4:
+            return True
+        if confidence < 0.35 and duration_s < 0.25 and len(words) <= 2 and not any(w in valid_short for w in words):
+            return True
+        return False
 
     def _get_reconnect_lock(self) -> asyncio.Lock:
         if self._reconnect_lock is None:
@@ -139,6 +240,9 @@ class DeepgramStreamingSession:
         self._current_turn_transcript = ""
         self._accumulated_finals = []
         self._last_partial_text = ""
+        self._last_partial_time = 0.0
+        self._current_partial_count = 0
+        self._incomplete_hold_count = 0
         self._turn_finalized = False
         self._last_final_text = ""
         self._last_final_time = 0.0
@@ -151,6 +255,20 @@ class DeepgramStreamingSession:
                     except Exception:
                         break
         logger.info(f"[DEEPGRAM_SESSION_RESET] call_id={self.call_id} clear_audio_queue={clear_audio_queue}")
+
+    def note_external_final(self, transcript: str) -> None:
+        """Record a final transcript handled by fallback STT so reconnected Deepgram will not re-process it."""
+        cleaned = clean_transcript_text(transcript or "")
+        if not cleaned:
+            return
+        self._last_final_text = cleaned
+        self._last_final_time = time.monotonic()
+        self._turn_finalized = True
+        self._current_turn_transcript = ""
+        self._accumulated_finals = []
+        self._last_partial_text = ""
+        self._last_partial_time = 0.0
+        self._current_partial_count = 0
 
     def _build_ws_url(self, include_keyterms: bool = True, override_model: Optional[str] = None) -> str:
         """Build the Deepgram WebSocket URL with numerals, smart format, and dynamic org keywords."""
@@ -167,6 +285,7 @@ class DeepgramStreamingSession:
             f"&interim_results=true"
             f"&endpointing={self.endpointing_ms}"
             f"&utterance_end_ms={safe_u_end}"
+            f"&vad_events=true"
             f"&smart_format=true"
             f"&punctuate=true"
             f"&numerals=true"
@@ -175,11 +294,18 @@ class DeepgramStreamingSession:
         is_multilingual_or_nova3 = ('nova-3' in str(model_name))
         if not include_keyterms:
             return base_url
-        kw_list = list(self.keywords)
-        if not is_multilingual_or_nova3 and self.organization_id and not kw_list:
+        kw_list = [
+            "Aminoid:5", "Aminoid AI:5", "Sanjay:4",
+            "tomorrow:4", "morning:3", "afternoon:3",
+            "HRMS:4", "Payroll:4",
+        ] + list(self.keywords)
+        if self.organization_id:
             try:
                 from src.services.booking_state_service import booking_state_service
-                kw_list = booking_state_service.get_organization_services_and_departments(self.organization_id)
+                org_kws = booking_state_service.get_organization_services_and_departments(self.organization_id) or []
+                for okw in org_kws:
+                    if okw not in kw_list:
+                        kw_list.append(okw)
             except Exception:
                 pass
         import urllib.parse
@@ -187,17 +313,20 @@ class DeepgramStreamingSession:
             language_terms = ["Tamil", "English", "Hindi", "Kannada", "Telugu"]
             kt_params = [f"&keyterm={urllib.parse.quote(term)}" for term in language_terms]
             if kw_list:
-                for kw in kw_list[:10]:
-                    clean_kw = re.sub(r'[^a-zA-Z0-9\s]', '', kw).strip()
+                for kw in kw_list[:20]:
+                    raw_term = str(kw).split(":")[0]
+                    clean_kw = re.sub(r'[^a-zA-Z0-9\s]', '', raw_term).strip()
                     if clean_kw and len(clean_kw) >= 3 and clean_kw not in language_terms:
                         kt_params.append(f"&keyterm={urllib.parse.quote(clean_kw)}")
             base_url += "".join(kt_params)
         elif kw_list:
             kw_params = []
-            for kw in kw_list[:15]:
-                clean_kw = re.sub(r'[^a-zA-Z0-9\s]', '', kw).strip()
+            for kw in kw_list[:20]:
+                parts = str(kw).split(":", 1)
+                clean_kw = re.sub(r'[^a-zA-Z0-9\s]', '', parts[0]).strip()
+                boost = parts[1].strip() if len(parts) > 1 and parts[1].strip().isdigit() else "2"
                 if clean_kw and len(clean_kw) >= 3:
-                    kw_params.append(f"&keywords={urllib.parse.quote(clean_kw)}:2")
+                    kw_params.append(f"&keywords={urllib.parse.quote(clean_kw)}:{boost}")
             if kw_params:
                 base_url += "".join(kw_params)
         return base_url
@@ -233,11 +362,13 @@ class DeepgramStreamingSession:
                 self._ws = await websockets.connect(
                     url,
                     additional_headers=headers,
+                    open_timeout=5.0,
                     ping_interval=20,
                     ping_timeout=20,
                     close_timeout=5,
                 )
                 self._connected = True
+                self._last_audio_sent_time = time.monotonic()
                 connect_dur_ms = round((time.monotonic() - t0) * 1000)
                 logger.info(
                     f"[DEEPGRAM_STREAM_CONNECTED] call_id={self.call_id} model={active_model} "
@@ -266,8 +397,16 @@ class DeepgramStreamingSession:
 
         self._connected = False
         self._ws = None
-        logger.error(f"[DEEPGRAM_CONNECT_FAIL] call_id={self.call_id} error='{last_exc}' reconnect_count={self._reconnect_count}")
-        logger.error(f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False error='{last_exc}' url='{last_url}'")
+        err_l = str(last_exc or "").lower()
+        is_dns_err = "getaddrinfo" in err_l or "gaierror" in err_l or "name or service not known" in err_l
+        logger.error(
+            f"[DEEPGRAM_CONNECT_FAIL] call_id={self.call_id} error='{last_exc}' "
+            f"dns_failure={is_dns_err} reconnect_count={self._reconnect_count}"
+        )
+        logger.error(
+            f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False provider=deepgram "
+            f"dns_failure={is_dns_err} error='{last_exc}' url='{last_url}'"
+        )
         return False
 
     async def _reconnect(self) -> bool:
@@ -316,19 +455,32 @@ class DeepgramStreamingSession:
                     pass
                 self._ws = None
 
-            # Drain stale audio from queue to avoid feeding old audio after reconnect
-            while not self._audio_queue.empty():
-                try:
-                    self._audio_queue.get_nowait()
-                except Exception:
-                    break
+            # Preserve recent queued audio when fallback is inactive so no brief-disconnect speech is dropped;
+            # only flush frames if fallback already owns audio handling.
+            if self._fallback_active:
+                while not self._audio_queue.empty():
+                    try:
+                        self._audio_queue.get_nowait()
+                    except Exception:
+                        break
+            else:
+                while self._audio_queue.qsize() > 75:
+                    try:
+                        self._audio_queue.get_nowait()
+                    except Exception:
+                        break
 
-            # Reset turn state so no stale partial transcripts leak into next turn
-            self.reset_turn()
+            # Reset transient partial state without wiping last_final dedup history
+            saved_last_text = getattr(self, "_last_final_text", "")
+            saved_last_time = getattr(self, "_last_final_time", 0.0)
+            self.reset_turn(clear_audio_queue=False)
+            self._last_final_text = saved_last_text
+            self._last_final_time = saved_last_time
 
+            backoffs = (0.4, 0.8, 1.5, 3.0, 5.0)
             while self._running and self._reconnect_count < self._max_reconnects:
                 self._reconnect_count += 1
-                backoff = min(2.0 ** (self._reconnect_count - 1), 8.0)
+                backoff = backoffs[min(self._reconnect_count - 1, len(backoffs) - 1)]
                 logger.info(
                     f"[DEEPGRAM_RECONNECT] call_id={self.call_id} attempt={self._reconnect_count}/{self._max_reconnects} "
                     f"backoff={backoff:.1f}s"
@@ -339,21 +491,31 @@ class DeepgramStreamingSession:
                     return False
 
                 if await self._connect_ws():
-                    # Re-launch send and recv loops only after lock is still held (no race)
+                    self._fallback_active = False
+                    # Re-launch send, recv, and keepalive loops only after lock is still held (no race)
                     send_task = asyncio.create_task(self._send_loop(), name=f"dg_send_{self.call_id}")
                     recv_task = asyncio.create_task(self._recv_loop(), name=f"dg_recv_{self.call_id}")
-                    self._tasks = [send_task, recv_task]
+                    keepalive_task = asyncio.create_task(self._keepalive_loop(), name=f"dg_keepalive_{self.call_id}")
+                    self._tasks = [send_task, recv_task, keepalive_task]
+                    logger.info(
+                        f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=True provider=deepgram "
+                        f"recovery_attempt={self._reconnect_count}"
+                    )
                     logger.info(f"[DEEPGRAM_RECONNECT_SUCCEEDED] call_id={self.call_id} attempt={self._reconnect_count}")
                     logger.info(f"[DEEPGRAM_RECONNECTED] call_id={self.call_id} attempt={self._reconnect_count}")
                     return True
 
             logger.error(
+                f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False provider=fallback_local "
+                f"reason='reconnect_exhausted'"
+            )
+            logger.error(
                 f"[DEEPGRAM_RECONNECT_FAILED] call_id={self.call_id} "
-                f"max_reconnects={self._max_reconnects} reached — STT unavailable for this call"
+                f"max_reconnects={self._max_reconnects} reached — fallback STT remains active"
             )
             logger.error(
                 f"[DEEPGRAM_RECONNECT_EXHAUSTED] call_id={self.call_id} "
-                f"max_reconnects={self._max_reconnects} reached — STT unavailable for this call"
+                f"max_reconnects={self._max_reconnects} reached — fallback STT remains active"
             )
             return False
 
@@ -428,7 +590,8 @@ class DeepgramStreamingSession:
             if await self._connect_ws():
                 send_task = asyncio.create_task(self._send_loop(), name=f"dg_send_{self.call_id}")
                 recv_task = asyncio.create_task(self._recv_loop(), name=f"dg_recv_{self.call_id}")
-                self._tasks = [send_task, recv_task]
+                keepalive_task = asyncio.create_task(self._keepalive_loop(), name=f"dg_keepalive_{self.call_id}")
+                self._tasks = [send_task, recv_task, keepalive_task]
                 logger.info(f"[DEEPGRAM_LANG_SWITCH_SUCCESS] call_id={self.call_id} now streaming STT in language='{target_lang}'")
                 logger.info(
                     f"\n[STT_LANGUAGE]"
@@ -464,7 +627,11 @@ class DeepgramStreamingSession:
         self._reconnect_count = 0
 
         if not await self._connect_ws():
-            self._running = False
+            self._connected = False
+            logger.warning(
+                f"[STT_CONNECTION_STATUS] call_id={self.call_id} connected=False provider=fallback_local "
+                f"reason='initial_connect_failed' — scheduling background Deepgram recovery"
+            )
             if self.on_error:
                 try:
                     res = self.on_error(self.call_id, Exception("Initial Deepgram connection failed"))
@@ -472,12 +639,16 @@ class DeepgramStreamingSession:
                         await res
                 except Exception:
                     pass
+            # Keep _running=True so fallback runs cleanly and Deepgram reconnects once DNS/network recovers
+            reconnect_task = asyncio.create_task(self._reconnect(), name=f"dg_init_reconnect_{self.call_id}")
+            self._tasks = [reconnect_task]
             return
 
-        # Spawn concurrent non-blocking tasks for sending audio & receiving transcripts
+        # Spawn concurrent non-blocking tasks for sending audio, keepalive & receiving transcripts
         send_task = asyncio.create_task(self._send_loop(), name=f"dg_send_{self.call_id}")
         recv_task = asyncio.create_task(self._recv_loop(), name=f"dg_recv_{self.call_id}")
-        self._tasks = [send_task, recv_task]
+        keepalive_task = asyncio.create_task(self._keepalive_loop(), name=f"dg_keepalive_{self.call_id}")
+        self._tasks = [send_task, recv_task, keepalive_task]
 
     def feed_pcm16_audio(self, pcm16_bytes: bytes):
         """
@@ -491,9 +662,27 @@ class DeepgramStreamingSession:
         except asyncio.QueueFull:
             pass  # Drop oldest frame to preserve live real-time latency
 
+    async def _keepalive_loop(self):
+        """Send periodic Deepgram KeepAlive every 2s when no audio was sent in the last 3s to prevent code=1011 idle timeout."""
+        while self._running and self._connected and self._ws:
+            try:
+                await asyncio.sleep(2.0)
+                if not (self._running and self._connected and self._ws):
+                    break
+                if (time.monotonic() - getattr(self, "_last_audio_sent_time", 0.0)) >= 3.0:
+                    await self._ws.send(json.dumps({"type": "KeepAlive"}))
+                    logger.debug(f"[DEEPGRAM_KEEPALIVE_SENT] call_id={self.call_id}")
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._running:
+                    logger.debug(f"[DEEPGRAM_KEEPALIVE_WARN] call_id={self.call_id}: {exc}")
+                break
+
     async def _send_loop(self):
         """Continuously streams raw PCM16 audio chunks to Deepgram over WebSocket."""
         last_audio_sent_time = time.monotonic()
+        self._last_audio_sent_time = last_audio_sent_time
         chunks_sent = 0
         while self._running and self._connected and self._ws:
             try:
@@ -504,6 +693,7 @@ class DeepgramStreamingSession:
                             self._audio_bytes_sent_in_utterance = 0
                         self._audio_bytes_sent_in_utterance += len(chunk)
                         await self._ws.send(chunk)
+                        self._last_audio_sent_time = time.monotonic()
                         now_t = time.time()
                         chunks_sent += 1
                         if chunks_sent == 1 or chunks_sent % 50 == 0:
@@ -616,19 +806,67 @@ class DeepgramStreamingSession:
             self._debounce_task.cancel()
             self._debounce_task = None
 
-        # If previous turn was finalized and NEW speech arrives, check for trailing duplicate frame
+        # If previous turn was finalized or a final was recently accepted, check for trailing duplicate frame
+        clean_curr = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', transcript).lower().strip() if transcript else ""
+        recent_last = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', getattr(self, "_recent_final_text", "") or "").lower().strip()
+        time_since_recent = now - getattr(self, "_recent_final_time", 0.0)
+        if transcript and not getattr(self, "_current_partial_count", 0) and time_since_recent < 1.2 and clean_curr and recent_last and clean_curr == recent_last:
+            if not speech_final and not is_final:
+                logger.info(
+                    f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"reason=adjacent_duplicate_after_final"
+                )
+            else:
+                logger.info(
+                    f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"reason=adjacent_duplicate_after_final"
+                )
+            logger.info(
+                f"[STT_TURN_AGGREGATION] utterance_id={self._current_utt_id} "
+                f"partial_count={getattr(self, '_current_partial_count', 0)} "
+                f"final_transcript='{transcript}' duplicate_status=DUPLICATE_DROPPED accepted_status=REJECTED"
+            )
+            return
+
         if transcript and self._turn_finalized:
-            clean_curr = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', transcript).lower().strip()
             clean_last = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', getattr(self, "_last_final_text", "") or "").lower().strip()
             time_since_final = now - getattr(self, "_last_final_time", 0.0)
 
-            # Drop frame ONLY if it is an exact identical transcript arriving within 0.5s of finalization (trailing duplicate packet from Deepgram)
-            if time_since_final < 0.5 and clean_curr and clean_last and clean_curr == clean_last:
-                logger.debug(f"[DEEPGRAM_DUP_FRAME] Trailing duplicate frame for finalized turn ignored: '{transcript}'")
+            # Drop frame ONLY if it is an exact identical transcript arriving within 1.2s of finalization (trailing duplicate packet from Deepgram)
+            if time_since_final < 1.2 and clean_curr and clean_last and clean_curr == clean_last:
+                if not speech_final and not is_final:
+                    logger.info(
+                        f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"reason=trailing_duplicate_after_final"
+                    )
+                else:
+                    logger.info(
+                        f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"reason=trailing_duplicate_after_final"
+                    )
+                logger.info(
+                    f"[STT_TURN_AGGREGATION] utterance_id={self._current_utt_id} "
+                    f"partial_count={getattr(self, '_current_partial_count', 0)} "
+                    f"final_transcript='{transcript}' duplicate_status=DUPLICATE_DROPPED accepted_status=REJECTED"
+                )
                 return
 
-            if transcript == self._last_final_text and time_since_final < 0.5:
-                # Duplicate frame of the just-finalized turn - ignore!
+            if transcript == self._last_final_text and time_since_final < 0.8:
+                if not speech_final and not is_final:
+                    logger.info(
+                        f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"reason=trailing_duplicate_after_final"
+                    )
+                else:
+                    logger.info(
+                        f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"reason=trailing_duplicate_after_final"
+                    )
+                logger.info(
+                    f"[STT_TURN_AGGREGATION] utterance_id={self._current_utt_id} "
+                    f"partial_count={getattr(self, '_current_partial_count', 0)} "
+                    f"final_transcript='{transcript}' duplicate_status=DUPLICATE_DROPPED accepted_status=REJECTED"
+                )
                 return
 
             # Genuine new turn starting: unfinalize immediately
@@ -636,6 +874,8 @@ class DeepgramStreamingSession:
             self._accumulated_finals = []
             self._current_turn_transcript = ""
             self._last_partial_text = ""
+            self._last_partial_time = 0.0
+            self._current_partial_count = 0
             self._utterance_start_time = now
             self._first_partial_time = now
             self._audio_bytes_sent_in_utterance = 0
@@ -648,9 +888,22 @@ class DeepgramStreamingSession:
 
         # ── Interim Transcript (CUSTOMER_PARTIAL) ───────────────────
         if not speech_final and not is_final:
+            if self._utterance_states.get(self._current_utt_id) in ("FINAL_RECEIVED", "PROCESSED"):
+                logger.info(
+                    f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"reason=utterance_already_finalized"
+                )
+                return
             interim_full = " ".join([p for p in (self._accumulated_finals + [transcript]) if p]).strip()
             if interim_full and interim_full != self._last_partial_text:
                 self._last_partial_text = interim_full
+                self._last_partial_time = now
+                self._current_partial_count = getattr(self, "_current_partial_count", 0) + 1
+                self._set_utt_state(self._current_utt_id, "RECEIVING_PARTIAL")
+                logger.info(
+                    f"[STT_PARTIAL_UPDATED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"partial_length={len(interim_full)} provisional_message_updated=True"
+                )
                 logger.info(
                     f"[DEEPGRAM_AUDIO_RECEIVED] call_id={self.call_id} utterance_id={self._current_utt_id} "
                     f"duration_s={duration_s:.2f}"
@@ -679,15 +932,21 @@ class DeepgramStreamingSession:
                     except Exception as e:
                         logger.warning(f"[DG_PARTIAL_CALLBACK_ERR] {e}")
 
-            # Safety fallback debounce timer (1.8s): fires ONLY if Deepgram VAD / UtteranceEnd hangs completely
+            # Safety fallback debounce timer (0.85s): fires ONLY if Deepgram VAD / UtteranceEnd hangs completely
             if interim_full:
                 if self._debounce_task and not self._debounce_task.done():
                     self._debounce_task.cancel()
 
                 target_utt = self._current_utt_id
-                async def _debounce_interim_finalize(txt: str, conf: float, dur: float, target_id: str):
+                wait_s = 3.5
+                async def _debounce_interim_finalize(txt: str, conf: float, dur: float, target_id: str, delay_s: float = wait_s):
                     try:
-                        await asyncio.sleep(1.1)
+                        await asyncio.sleep(delay_s)
+                        while not self._turn_finalized and self._running and self._current_utt_id == target_id:
+                            quiet_s = time.monotonic() - getattr(self, "_last_partial_time", 0.0)
+                            if quiet_s >= 1.2:
+                                break
+                            await asyncio.sleep(max(0.1, 1.2 - quiet_s))
                         if not self._turn_finalized and self._running and self._current_utt_id == target_id:
                             logger.info(f"[DEEPGRAM_ENDPOINT] Long interim fallback finalized: '{txt}' utt_id={target_id}")
                             self._speech_endpoint_time = time.monotonic()
@@ -709,8 +968,20 @@ class DeepgramStreamingSession:
             accumulated_text = " ".join(self._accumulated_finals).strip() or transcript
 
             if accumulated_text:
+                if self._utterance_states.get(self._current_utt_id) in ("FINAL_RECEIVED", "PROCESSED"):
+                    logger.info(
+                        f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"reason=utterance_already_finalized"
+                    )
+                    return
                 if accumulated_text != self._last_partial_text:
                     self._last_partial_text = accumulated_text
+                    self._current_partial_count = getattr(self, "_current_partial_count", 0) + 1
+                    self._set_utt_state(self._current_utt_id, "RECEIVING_PARTIAL")
+                    logger.info(
+                        f"[STT_PARTIAL_UPDATED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                        f"partial_length={len(accumulated_text)} provisional_message_updated=True"
+                    )
                     logger.info(
                         f"[DEEPGRAM_AUDIO_RECEIVED] call_id={self.call_id} utterance_id={self._current_utt_id} "
                         f"duration_s={duration_s:.2f}"
@@ -735,14 +1006,20 @@ class DeepgramStreamingSession:
                         except Exception as e:
                             logger.warning(f"[DG_PARTIAL_CALLBACK_ERR] {e}")
 
-                # Safety fallback debounce timer (1.2s) in case speech_final is delayed by extreme line noise
+                # Safety fallback debounce timer (0.55s) in case speech_final is delayed by line noise
                 if self._debounce_task and not self._debounce_task.done():
                     self._debounce_task.cancel()
 
                 target_utt = self._current_utt_id
-                async def _debounce_finalize(txt: str, conf: float, dur: float, target_id: str):
+                if self._is_incomplete_trailing_clause(accumulated_text):
+                    wait_final_s = 1.2
+                elif self._is_complete_conversational_question(accumulated_text) or accumulated_text.rstrip().endswith((".", "?", "!")):
+                    wait_final_s = 0.35
+                else:
+                    wait_final_s = 0.55
+                async def _debounce_finalize(txt: str, conf: float, dur: float, target_id: str, delay_s: float = wait_final_s):
                     try:
-                        await asyncio.sleep(0.8)
+                        await asyncio.sleep(delay_s)
                         if not self._turn_finalized and self._running and self._current_utt_id == target_id:
                             logger.info(f"[DEEPGRAM_ENDPOINT] Final chunk debounce finalized: '{txt}' utt_id={target_id}")
                             self._speech_endpoint_time = time.monotonic()
@@ -771,6 +1048,15 @@ class DeepgramStreamingSession:
                 elif not self._accumulated_finals or transcript != self._accumulated_finals[-1]:
                     self._accumulated_finals.append(transcript)
             final_text = " ".join(self._accumulated_finals).strip() or transcript or getattr(self, "_last_partial_text", "").strip()
+            if accum_prior and transcript and final_text != accum_prior:
+                logger.info(
+                    f"[STT_CONTINUATION_RECEIVED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"text='{final_text}'"
+                )
+                logger.info(
+                    f"[STT_CONTINUATION_MERGED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"prior_text='{accum_prior}' continuation_text='{transcript}' merged_text='{final_text}'"
+                )
 
             if not final_text:
                 # Pure silence endpoint without any prior speech in this turn
@@ -780,15 +1066,76 @@ class DeepgramStreamingSession:
                 self._current_turn_transcript = ""
                 self._accumulated_finals = []
                 self._last_partial_text = ""
+                self._last_partial_time = 0.0
+                return
+
+            if self._is_complete_conversational_question(final_text):
+                logger.info(
+                    f"[STT_VALID_QUESTION_ACCEPTED] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"text='{final_text}' reason=complete_conversational_question"
+                )
+
+            # Hold dangling incomplete fragments once so immediate caller continuation stays on the same utterance
+            if self._is_incomplete_trailing_clause(final_text) and getattr(self, "_incomplete_hold_count", 0) < 1:
+                self._incomplete_hold_count = getattr(self, "_incomplete_hold_count", 0) + 1
+                self._accumulated_finals = [final_text]
+                self._last_partial_text = final_text
+                self._set_utt_state(self._current_utt_id, "RECEIVING_PARTIAL")
+                hold_ms = max(300, min(1500, int(getattr(settings, "STT_INCOMPLETE_HOLD_MS", 850) or 850)))
+                logger.info(
+                    f"[STT_FRAGMENT_HELD] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"text='{final_text}' hold_ms={hold_ms} reason=incomplete_trailing_clause"
+                )
+                logger.info(
+                    f"[STT_INCOMPLETE_FRAGMENT_HELD] call_id={self.call_id} utterance_id={self._current_utt_id} "
+                    f"text='{final_text}' reason=incomplete_trailing_clause"
+                )
+                if self.on_partial:
+                    try:
+                        res = self.on_partial(self._current_utt_id, final_text, duration_s)
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception:
+                        pass
+
+                target_utt = self._current_utt_id
+                async def _debounce_incomplete_hold(txt: str, conf: float, dur: float, target_id: str, h_ms: int):
+                    try:
+                        await asyncio.sleep(h_ms / 1000.0)
+                        if not self._turn_finalized and self._running and self._current_utt_id == target_id:
+                            if len(txt.split()) <= 1 and self._is_non_meaningful_fragment(txt, conf, dur):
+                                logger.info(
+                                    f"[STT_INCOMPLETE_FRAGMENT_HELD] call_id={self.call_id} utterance_id={target_id} "
+                                    f"text='{txt}' action=DISCARDED_NO_CONTINUATION"
+                                )
+                                self.reset_turn(clear_audio_queue=False)
+                            else:
+                                logger.info(
+                                    f"[STT_HOLD_TIMEOUT_RELEASED] call_id={self.call_id} utterance_id={target_id} "
+                                    f"hold_duration_ms={h_ms} release_reason=hold_timeout_no_continuation"
+                                )
+                                await self._finalize_utterance(txt, conf, dur)
+                    except asyncio.CancelledError:
+                        pass
+
+                coro = _debounce_incomplete_hold(final_text, confidence, duration_s, target_utt, hold_ms)
+                try:
+                    self._debounce_task = asyncio.create_task(coro)
+                except RuntimeError:
+                    coro.close()
                 return
 
             await self._finalize_utterance(final_text, confidence, duration_s)
 
     async def _finalize_utterance(self, transcript: str, confidence: float, duration_s: float):
         """Emit CUSTOMER_FINAL, trigger conversational AI, and reset utterance state cleanly."""
-        if self._debounce_task and not self._debounce_task.done():
+        try:
+            _curr_task = asyncio.current_task()
+        except RuntimeError:
+            _curr_task = None
+        if self._debounce_task and not self._debounce_task.done() and self._debounce_task is not _curr_task:
             self._debounce_task.cancel()
-            self._debounce_task = None
+        self._debounce_task = None
 
         now = time.monotonic()
         text = clean_transcript_text(transcript)
@@ -796,14 +1143,34 @@ class DeepgramStreamingSession:
             return
 
         utt_id = self._current_utt_id
-        if utt_id in self._processed_final_utt_ids:
+        partial_cnt = getattr(self, "_current_partial_count", 0)
+        if utt_id in self._processed_final_utt_ids or self._utterance_states.get(utt_id) in ("FINAL_RECEIVED", "PROCESSED"):
+            logger.info(
+                f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_id} utterance_id={utt_id} "
+                f"reason=utterance_already_finalized"
+            )
+            logger.info(
+                f"[STT_TURN_AGGREGATION] utterance_id={utt_id} partial_count={partial_cnt} "
+                f"final_transcript='{text}' duplicate_status=DUPLICATE_UTT_ID accepted_status=REJECTED"
+            )
             return
+        self._set_utt_state(utt_id, "FINAL_RECEIVED")
         self._processed_final_utt_ids.add(utt_id)
+        logger.info(
+            f"[STT_FINAL_ACCEPTED] call_id={self.call_id} utterance_id={utt_id} "
+            f"final_transcript='{text}' accepted=true"
+        )
+        logger.info(
+            f"[STT_TURN_AGGREGATION] utterance_id={utt_id} partial_count={partial_cnt} "
+            f"final_transcript='{text}' duplicate_status=NONE accepted_status=ACCEPTED"
+        )
 
         # Mark finalized for this turn
         self._turn_finalized = True
         self._last_final_text = text
         self._last_final_time = now
+        self._recent_final_text = text
+        self._recent_final_time = now
 
         # Immediately advance utterance counter for next turn so no trailing frame can reuse this utt_id
         self._utterance_counter += 1
@@ -898,6 +1265,9 @@ class DeepgramStreamingSession:
         self._current_turn_transcript = ""
         self._accumulated_finals = []
         self._last_partial_text = ""
+        self._last_partial_time = 0.0
+        self._current_partial_count = 0
+        self._incomplete_hold_count = 0
 
         # Dispatch final transcript to conversational decision engine exactly once
         if self.on_final:
@@ -907,6 +1277,8 @@ class DeepgramStreamingSession:
                     await res
             except Exception as e:
                 logger.error(f"[DG_FINAL_CALLBACK_ERR] call_id={self.call_id} utt_id={utt_id} text='{text}': {e}", exc_info=True)
+            finally:
+                self._set_utt_state(utt_id, "PROCESSED")
 
     async def _handle_utterance_end(self, data: Dict[str, Any]):
         """Deepgram indicates customer finished speaking turn."""
@@ -942,6 +1314,7 @@ class DeepgramStreamingSession:
         self._audio_bytes_sent_in_utterance = 0
         self._current_turn_transcript = ""
         self._last_partial_text = ""
+        self._last_partial_time = 0.0
 
     async def stop(self):
         """Cleanly close WebSocket connection and release streaming resources."""
@@ -985,7 +1358,9 @@ class DeepgramStreamingSession:
                 pass
         self._tasks.clear()
 
-        # Drain audio queue
+        # Drain audio queue and clear bounded utterance states on call completion
+        self._utterance_states.clear()
+        self._processed_final_utt_ids.clear()
         while not self._audio_queue.empty():
             try:
                 self._audio_queue.get_nowait()

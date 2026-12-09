@@ -82,6 +82,7 @@ class TTSService:
             try:
                 from src.services.murf_tts import murf_tts
                 murf_key, murf_voice, murf_model = murf_tts.get_credentials()
+                murf_tts.prewarm_connection()
                 logger.info(
                     "[TTS] Verifying Murf TTS provider status at startup "
                     "(key=%s, voice=%s, modelVersion=%s)...",
@@ -253,12 +254,12 @@ class TTSService:
         self._log_tts_diagnostics(res)
         return res
 
-    def synthesize_speech(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> bytes:
+    def synthesize_speech(self, text: str, language: str = "en", voice_id: Optional[str] = None, on_chunk: Optional[Any] = None) -> bytes:
         """Synthesize text into MP3/WAV audio bytes using the explicitly configured provider."""
-        res = self.synthesize_speech_with_metadata(text, language=language, voice_id=voice_id)
+        res = self.synthesize_speech_with_metadata(text, language=language, voice_id=voice_id, on_chunk=on_chunk)
         return res.audio_bytes
 
-    def synthesize_speech_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> TTSResult:
+    def synthesize_speech_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None, on_chunk: Optional[Any] = None) -> TTSResult:
         """
         Synthesize text into MP3/WAV audio bytes and return full provider/diagnostic metadata.
         Routes explicitly by language configuration without silently falling back to gTTS.
@@ -423,12 +424,16 @@ class TTSService:
                 return res
 
             try:
+                telephony_fmt = (get_dynamic_env_value("MURF_STREAM_FORMAT", "ULAW") or "ULAW").upper()
+                telephony_sr = int(get_dynamic_env_value("MURF_SAMPLE_RATE", "8000") or 8000)
                 murf_audio = murf_tts.synthesize(
                     clean_text,
                     voice_id=requested_voice,
                     model=requested_model,
                     language=target_lang,
-                    format="MP3",
+                    format=telephony_fmt,
+                    sample_rate=telephony_sr,
+                    on_chunk=on_chunk if (telephony_fmt == "ULAW" and telephony_sr == 8000) else None,
                 )
                 meta = getattr(murf_tts, "last_synthesis_meta", {}) or {}
                 m_voice = str(meta.get("voice_id") or requested_voice)
@@ -632,7 +637,7 @@ class TTSService:
             # Fallback: simple byte chunking / raw ulaw encoding
             return self.pcm_to_ulaw(audio_bytes[:16000])
 
-    _MURF_ASYNC_TIMEOUT_S = 2.8
+    _MURF_ASYNC_TIMEOUT_S = 2.6
 
     @staticmethod
     def _normalize_gtts_lang(language: Optional[str]) -> str:
@@ -649,12 +654,12 @@ class TTSService:
             return "ml"
         return "en"
 
-    async def synthesize_speech_async(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> bytes:
+    async def synthesize_speech_async(self, text: str, language: str = "en", voice_id: Optional[str] = None, on_chunk: Optional[Any] = None) -> bytes:
         """Asynchronously synthesize speech without blocking the event loop, with strict provider/fallback telemetry."""
-        res = await self.synthesize_speech_async_with_metadata(text, language=language, voice_id=voice_id)
+        res = await self.synthesize_speech_async_with_metadata(text, language=language, voice_id=voice_id, on_chunk=on_chunk)
         return res.audio_bytes
 
-    async def synthesize_speech_async_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None) -> TTSResult:
+    async def synthesize_speech_async_with_metadata(self, text: str, language: str = "en", voice_id: Optional[str] = None, on_chunk: Optional[Any] = None) -> TTSResult:
         """Asynchronously synthesize speech and return exact TTSResult metadata (requested vs actual provider)."""
         clean_text = clean_markdown_for_voice(text or "").strip()
         if not clean_text:
@@ -669,7 +674,7 @@ class TTSService:
 
         try:
             res = await asyncio.wait_for(
-                asyncio.to_thread(self.synthesize_speech_with_metadata, clean_text, language, voice_id),
+                asyncio.to_thread(self.synthesize_speech_with_metadata, clean_text, language, voice_id, on_chunk),
                 timeout=self._MURF_ASYNC_TIMEOUT_S
             )
             self.last_result = res

@@ -42,31 +42,30 @@ class AIService:
 
     def _get_verified_gemini_models(self) -> List[str]:
         now = time.monotonic()
-        primary_model = getattr(settings, "GEMINI_MODEL", "gemini-flash-lite-latest") or "gemini-flash-lite-latest"
+        primary_model = getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite"
+        if primary_model == "gemini-flash-lite-latest":
+            primary_model = "gemini-3.5-flash-lite"
         candidates = [
             primary_model,
-            "gemini-flash-lite-latest",
-            "gemini-3.5-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-3.6-flash",
-            "gemini-3.7-flash",
-            "gemini-flash-latest",
-            "gemini-3.8-flash"
+            "gemini-3.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
         ]
-        obsolete = {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash"}
+        obsolete = {"gemini-1.5-flash", "gemini-flash-lite-latest", "gemini-2.0-flash"}
         valid = []
         for m in candidates:
             if not m or m in valid:
                 continue
-            if m in obsolete and m != primary_model:
+            if m in obsolete:
                 continue
             cooldown = self._exhausted_gemini_models.get(m, 0.0)
             if now < cooldown:
                 continue
             valid.append(m)
         if not valid:
-            valid = ["gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+            valid = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
         return valid
 
     def _mark_gemini_model_exhausted(self, model: str, error_msg: str):
@@ -81,17 +80,23 @@ class AIService:
             logger.warning(f"[GEMINI OBSOLETE] Model '{model}' not found (404). Placing in cooldown.")
             self._exhausted_gemini_models[model] = time.monotonic() + 86400.0
 
-    def _build_gemini_config(self, target_model: str, system_prompt: str, max_tokens: int = 120):
+    def _build_gemini_config(self, target_model: str, system_prompt: str, max_tokens: int = 100):
         cfg_kwargs = dict(
             system_instruction=system_prompt,
             temperature=0.2,
-            max_output_tokens=max_tokens
+            max_output_tokens=max_tokens,
         )
+        if hasattr(types, "AutomaticFunctionCallingConfig"):
+            try:
+                cfg_kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(disable=True)
+            except Exception:
+                pass
         if hasattr(types, "ThinkingConfig"):
             try:
-                if "3.5" in target_model:
+                m_low = (target_model or "").lower()
+                if "3.5" in m_low or "3.6" in m_low or "3-flash" in m_low:
                     cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL", include_thoughts=False)
-                elif "3.7" in target_model or "3.8" in target_model:
+                elif "2.5" in m_low or "flash-lite" in m_low:
                     cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
             except Exception:
                 pass
@@ -151,8 +156,8 @@ class AIService:
                 self.mistral_client = OpenAI(
                     api_key=mistral_key,
                     base_url=mistral_url,
-                    timeout=5.0,
-                    max_retries=1
+                    timeout=4.0,
+                    max_retries=0
                 )
                 logger.info(
                     "[AI SERVICE] Mistral LLM client initialized/updated (%s).",
@@ -171,8 +176,8 @@ class AIService:
                 self.xai_client = OpenAI(
                     api_key=xai_key,
                     base_url=xai_url,
-                    timeout=5.0,
-                    max_retries=1
+                    timeout=4.0,
+                    max_retries=0
                 )
                 logger.info(
                     "[AI SERVICE] xAI client initialized/updated (%s).",
@@ -552,6 +557,36 @@ class AIService:
         effective_lang = (conversation_language if conversation_language in ("ta", "hi", "kn", "te") else None) or sess_lang or "en"
         curr_lang = effective_lang if effective_lang in ("ta", "hi", "kn", "te") else "en"
 
+        # Fast sub-50ms short-ack / mid-call greeting check-in when session is IDLE (without overriding topic/anti-repeat hello)
+        bs_state = ""
+        has_topic = False
+        if booking_session:
+            bs_state = str(
+                booking_session.get("state", "") if isinstance(booking_session, dict) else getattr(booking_session, "state", "")
+            ).upper()
+            has_topic = bool(
+                booking_session.get("current_topic") if isinstance(booking_session, dict) else getattr(booking_session, "current_topic", None)
+            )
+        _greeting_phrases = {
+            "hi", "hello", "hey", "yeah hi", "yes hi", "hi there", "hello there",
+            "yeah hello", "ok hi", "okay hi", "i said hi", "said hi",
+            "say hello", "say hi",
+            "good morning", "good afternoon", "good evening",
+            "hi how are you", "hello how are you", "hey how are you", "how are you",
+        }
+        if curr_lang == "en" and bs_state in ("", "IDLE", "NONE", "BOOKINGSTATE.IDLE") and txt_clean in {"say hello", "say hi"}:
+            return "Hello! How can I help you today?"
+        if curr_lang == "en" and bs_state in ("", "IDLE", "NONE", "BOOKINGSTATE.IDLE") and not has_topic and txt_clean in _greeting_phrases:
+            if "said hi" in txt_clean:
+                return f"Hi! I hear you—thanks for calling {org_name}. How can I help you today?"
+            if "how are you" in txt_clean:
+                return f"Hi! I'm doing great, thanks for calling {org_name}. How can I help you today?"
+            if is_ongoing and session_history:
+                return f"Hi! Thanks for calling {org_name}. How can I help you today?"
+            if welcome_greeting and org_name.lower() in welcome_greeting.lower():
+                return welcome_greeting
+            return f"Hi! Thanks for calling {org_name}. How can I help you today?"
+
         if curr_lang != "en":
             already_greeted = is_ongoing or bool(
                 (booking_session and getattr(booking_session, "greeting_sent", False))
@@ -817,6 +852,7 @@ class AIService:
         already_greeted = is_ongoing or bool(
             (booking_session and getattr(booking_session, "greeting_sent", False))
             or (isinstance(booking_session, dict) and booking_session.get("greeting_sent"))
+            or any(h.get("role") in ("model", "assistant") for h in (session_history or []))
         )
 
         greetings = {
@@ -842,12 +878,16 @@ class AIService:
                 call_id = getattr(booking_session, "call_sid", None) or getattr(booking_session, "call_id", None) or getattr(booking_session, "session_id", None)
                 curr_topic = getattr(booking_session, "current_topic", None) or getattr(booking_session, "booking_data", {}).get("current_topic")
 
-        if not curr_topic and call_id:
+        ctx_obj = None
+        if call_id:
             try:
                 from src.services.context_service import context_service
-                ctx_obj = context_service.get_context(call_id)
-                if ctx_obj and ctx_obj.active_topic:
+                sess_id_arg = booking_session.get("session_id") if isinstance(booking_session, dict) else getattr(booking_session, "session_id", None)
+                ctx_obj = context_service.get_context(call_id, session_id=sess_id_arg, organization_id=organization_id)
+                if not curr_topic and ctx_obj and ctx_obj.active_topic:
                     curr_topic = ctx_obj.active_topic
+                elif not curr_topic and ctx_obj and ctx_obj.previous_topic:
+                    curr_topic = ctx_obj.previous_topic
             except Exception:
                 pass
 
@@ -944,20 +984,33 @@ class AIService:
 
         # ── Case 2: Greeting return after already greeted (and not in mid-topic) ──
         # Caller responds to initial greeting with "Good afternoon", "Hello", etc.
-        # Respond naturally with a brief greeting acknowledgement.
-        # NEVER replay opening greeting or append last_ai_text!
+        # Respond naturally with a brief varied greeting acknowledgement (never replay opening greeting).
         if is_pure_greeting and already_greeted and not has_active_context:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'greeting'} bypassed=true reason=greeting_acknowledgement")
+            repeat_count = 1
+            if isinstance(booking_session, dict):
+                repeat_count = booking_session.get("_hello_repeat_count", 0) + 1
+                booking_session["_hello_repeat_count"] = repeat_count
+            elif booking_session is not None and hasattr(booking_session, "booking_data"):
+                repeat_count = booking_session.booking_data.get("_hello_repeat_count", 0) + 1
+                booking_session.booking_data["_hello_repeat_count"] = repeat_count
+
             if curr_lang == "ta":
-                return "வணக்கம்! சொல்லுங்க, உங்களுக்கு என்ன உதவி வேணும்?"
+                if repeat_count <= 1:
+                    return "வணக்கம்! சொல்லுங்க, எந்த விவரம் வேணும்?"
+                return "சொல்லுங்க, நான் கேட்டுட்டு இருக்கேன். நீங்க என்ன தெரிஞ்சுக்க விரும்புறீங்க?"
             elif "good morning" in txt_clean:
                 return "Good morning! How can I help you today?"
             elif "good afternoon" in txt_clean:
                 return "Good afternoon! How can I help you today?"
             elif "good evening" in txt_clean:
                 return "Good evening! How can I help you today?"
+            elif repeat_count <= 1:
+                return "Hello! I'm listening — what would you like to know?"
+            elif repeat_count == 2:
+                return "Yes, I'm right here! What would you like to explore?"
             else:
-                return "Hello! How can I help you today?"
+                return "Yes, I can hear you clearly. Please go ahead."
 
         # ── Case 3: Connection Reassurance / Audio Check / Mid-topic presence check ──
         is_connection_check = audio_check_match or (is_pure_greeting and has_active_context) or intent in ("connection_reassurance", "CONNECTION_REASSURANCE", "silence_check", "audio_check")
@@ -991,11 +1044,14 @@ class AIService:
             # Tamil audio check / connection reassurance
             if curr_lang == "ta":
                 if any(p in txt_clean for p in ["can you hear me", "hear me", "கேட்கிறதா", "audible"]):
-                    return "ஆமா, உங்க voice தெளிவா கேக்குதுங்க! நான் உங்களுக்கு எப்படி help பண்ணலாம்?"
+                    return "ஆமா, உங்க voice தெளிவா கேக்குதுங்க! தொடர்ந்து சொல்லுங்க."
+                if curr_topic:
+                    return f"ஆமா, நான் இங்கதான் இருக்கேன்! நாம {curr_topic} பத்தி பேசிட்டு இருந்தோம், தொடர்ந்து சொல்லுங்க."
+                if ctx_obj and (ctx_obj.conversation_goal == "PRODUCT_INQUIRY" or ctx_obj.last_user_message):
+                    return "ஆமா, நான் கேட்டுட்டு இருக்கேன்! நம்ம பேச்சுல இருந்து தொடர்ந்து சொல்லுங்க."
                 if repeat_count == 1:
-                    return "வணக்கம்! நான் இங்கதான் இருக்கேன். சொல்லுங்க, உங்களுக்கு என்ன உதவி வேணும்?"
-                else:
-                    return "நான் உங்ககூடதான் இருக்கேன். சொல்லுங்க, உங்களுக்கு என்ன உதவி வேணும்?"
+                    return "ஆமா, நான் இங்கதான் இருக்கேன். சொல்லுங்க, என்ன தெரிஞ்சுக்கணும்?"
+                return "நான் உங்ககூடதான் இருக்கேன். தொடர்ந்து சொல்லுங்க."
 
             # If asking "can you hear me" in English:
             if any(p in txt_clean for p in ["can you hear me", "can you hear", "hear me", "am i audible"]):
@@ -1041,13 +1097,20 @@ class AIService:
                     else:
                         return f"I'm still here with you. Would you like to continue discussing {curr_topic}?"
 
-            # Clean standalone reassurance without compounding old responses or replaying greetings
+            # Clean standalone reassurance preserving active product/conversation continuity
+            if ctx_obj and (ctx_obj.conversation_goal == "PRODUCT_INQUIRY" or (ctx_obj.entities or {}).get("products")):
+                prods = (ctx_obj.entities or {}).get("products") or []
+                prod_hint = prods[-1] if len(prods) == 1 else "our company products"
+                if repeat_count == 1:
+                    return f"Yes, I'm right here! We were discussing {prod_hint}. Which details would you like next?"
+                return f"I'm still here with you. Would you like to continue discussing {prod_hint}?"
+
             if repeat_count == 1:
-                return "Yes, I'm right here! How may I assist you with our services today?"
+                return "Yes, I'm right here! Please go ahead with your question."
             elif repeat_count == 2:
-                return "I'm still here with you. How can I assist you?"
+                return "I'm still here with you. Please go ahead."
             else:
-                return "Yes, I can hear you clearly. Please let me know how I can help whenever you're ready."
+                return "Yes, I can hear you clearly. Please continue whenever you're ready."
 
         if origin_match:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'origin_inquiry'} bypassed=true reason=company_location_answer")
@@ -1091,7 +1154,11 @@ class AIService:
                 from src.services.booking_state_service import booking_state_service
                 resume_prompt = booking_state_service.get_silence_prompt(booking_session)
                 return f"Yes! {resume_prompt}"
-            return "Yes, how may I assist you today?"
+            if curr_topic:
+                return f"Sure! What would you like to know next about {curr_topic} — features, pricing, or a demo?"
+            if ctx_obj and (ctx_obj.last_ai_response or ctx_obj.conversation_goal):
+                return None
+            return "Sure! What would you like to explore?"
 
         if txt_clean in {"yeah good", "doing good", "good", "great", "im good", "i am good", "fine", "all good"}:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'acknowledgement'} bypassed=true reason=acknowledgement")
@@ -1099,7 +1166,11 @@ class AIService:
                 from src.services.booking_state_service import booking_state_service
                 resume_prompt = booking_state_service.get_silence_prompt(booking_session)
                 return f"Glad to hear! {resume_prompt}"
-            return "Glad to hear! How may I assist you today?"
+            if curr_topic:
+                return f"Glad to hear! Would you like more details about {curr_topic}?"
+            if ctx_obj and (ctx_obj.last_ai_response or ctx_obj.conversation_goal):
+                return None
+            return "Glad to hear! How can I help you today?"
 
         if txt_clean in {"i see", "okay", "alright", "got it", "sure", "cool", "ok"}:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'acknowledgement'} bypassed=true reason=acknowledgement")
@@ -1107,15 +1178,62 @@ class AIService:
                 from src.services.booking_state_service import booking_state_service
                 resume_prompt = booking_state_service.get_silence_prompt(booking_session)
                 return f"Understood. {resume_prompt}"
-            return "Understood. How can I assist you further?"
+            if curr_topic:
+                return f"Understood. Would you like to explore {curr_topic} pricing, features, or schedule a demo?"
+            if ctx_obj and (ctx_obj.last_ai_response or ctx_obj.conversation_goal):
+                return None
+            return "Understood. What would you like to check next?"
 
         if any(p in txt_clean for p in ["dont be an idiot", "dont be a idiot", "be an idiot", "are you an idiot", "stop being an idiot", "be serious"]):
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'moderation'} bypassed=true reason=moderation_response")
-            return "I apologize for any confusion. How may I assist you with our services today?"
+            if curr_topic:
+                return f"I apologize for any confusion. Let's continue with {curr_topic} — what detail can I clarify for you?"
+            return "I apologize for any confusion. Please let me know what you'd like me to clarify."
 
         logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'unknown'} bypassed=false reason=no_fast_rule_match")
         return None
 
+    @staticmethod
+    def _format_conv_state_block(conversation_state: Optional[Dict[str, Any]], intent: str) -> str:
+        if not conversation_state:
+            return ""
+        collected = conversation_state.get("collected_fields") or {}
+        missing = conversation_state.get("missing_fields") or []
+        stage = conversation_state.get("current_stage") or "IDLE"
+        c_intent = conversation_state.get("current_intent") or intent
+        active_topic = conversation_state.get("active_topic") or conversation_state.get("current_topic") or ""
+        previous_topic = conversation_state.get("previous_topic") or ""
+        goal = conversation_state.get("conversation_goal") or ""
+        last_q = conversation_state.get("previous_customer_question") or conversation_state.get("last_user_message") or ""
+        last_ai = conversation_state.get("last_ai_response") or ""
+        entities = conversation_state.get("entities") or {}
+        reqs = conversation_state.get("customer_requirements") or []
+        followup_ctx = conversation_state.get("resolved_followup_context") or ""
+
+        lines = [
+            "=== [CONVERSATION STATE] ===",
+            f"Intent: {c_intent}",
+            f"Stage: {stage}",
+        ]
+        if active_topic:
+            lines.append(f"Active Topic: {active_topic}")
+        if previous_topic:
+            lines.append(f"Previous Topic: {previous_topic}")
+        if goal:
+            lines.append(f"Conversation Goal: {goal}")
+        if last_q:
+            lines.append(f"Previous Customer Question: {last_q[:160]}")
+        if last_ai:
+            lines.append(f"Previous AI Response: {last_ai[:200]}")
+        if entities and any(entities.values()):
+            lines.append(f"Entities: {entities}")
+        if reqs:
+            lines.append(f"Customer Requirements: {reqs[-3:]}")
+        if followup_ctx:
+            lines.append(f"Resolved Follow-Up Context: {followup_ctx}")
+        lines.append(f"Collected Information: {collected}")
+        lines.append(f"Missing Information: {missing}")
+        return "\n".join(lines) + "\n\n"
 
     def generate_response(
         self,
@@ -1201,26 +1319,20 @@ class AIService:
 
         # Structured Prompt Assembly
         formatted_history = ""
+        prior_history = []
         if session_history and len(session_history) > 0:
+            prior_history = (
+                session_history[:-1]
+                if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text)
+                else session_history
+            )
             history_lines = []
-            for h in session_history[-8:]:  # Last 8 turns keeps prompt compact and fast
+            for h in prior_history[-6:]:  # Last 6 turns keeps prompt compact and fast
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
                 history_lines.append(f"{role_label}: {h.get('text', '')}")
             formatted_history = "\n".join(history_lines)
 
-        conv_state_block = ""
-        if conversation_state:
-            collected = conversation_state.get("collected_fields") or {}
-            missing = conversation_state.get("missing_fields") or []
-            stage = conversation_state.get("current_stage") or "IDLE"
-            c_intent = conversation_state.get("current_intent") or intent
-            conv_state_block = (
-                f"=== [CONVERSATION STATE] ===\n"
-                f"Intent: {c_intent}\n"
-                f"Stage: {stage}\n"
-                f"Collected Information: {collected}\n"
-                f"Missing Information: {missing}\n\n"
-            )
+        conv_state_block = self._format_conv_state_block(conversation_state, intent)
 
         context_block = (
             f"=== [RAG CONTEXT (ACTIVE KNOWLEDGE BASE)] ===\n{clean_context}\n"
@@ -1228,10 +1340,43 @@ class AIService:
             "=== [RAG CONTEXT (ACTIVE KNOWLEDGE BASE)] ===\nNo specific business knowledge base records retrieved for this query. If the caller is asking a general knowledge, science, physics, history, geography, or trivia question (such as speed of light or capital cities), answer it directly using general knowledge.\n"
         )
 
+        anti_repeat_note = ""
+        last_ai_msg = ""
+        for h in reversed(prior_history):
+            if h.get("role") in ("model", "assistant") and h.get("text"):
+                last_ai_msg = h.get("text", "").strip()
+                break
+        if last_ai_msg or (conversation_state and (conversation_state.get("active_topic") or conversation_state.get("resolved_followup_context"))):
+            topic_anchor = (conversation_state or {}).get("active_topic") or (conversation_state or {}).get("previous_topic") or ""
+            followup_ctx = (conversation_state or {}).get("resolved_followup_context") or ""
+            anti_repeat_note = (
+                f"\n[ANTI-REPETITION RULE]: "
+                + (f"Your previous reply already said '{last_ai_msg[:120]}'. " if last_ai_msg else "")
+                + (f"Active topic is '{topic_anchor}'. " if topic_anchor else "")
+                + (f"Resolved follow-up context: {followup_ctx}. " if followup_ctx else "")
+                + "Do NOT repeat previous questions, do NOT restart greetings, and NEVER say 'How may I assist you today?' or 'How can I help you with our services?'. "
+                + "Interpret short follow-ups (features, pricing, demo, names, or clarifications) directly against the active discussion.\n"
+            )
+
+        product_grounding_note = ""
+        if clean_context and (intent in ("product_information", "product_inquiry", "pricing_inquiry") or any(w in (text or "").lower() for w in ("product", "products", "offer", "available", "recommend", "solution", "solutions"))):
+            product_grounding_note = (
+                "\n[STRICT KNOWLEDGE GROUNDING]: Answer directly using ONLY the products, features, availability, "
+                "and pricing explicitly stated in [RAG CONTEXT]. NEVER invent product names or offerings not present "
+                "in [RAG CONTEXT]. Keep your answer to 1-2 concise spoken sentences before asking one relevant follow-up question.\n"
+            )
+        if any(p in (text or "").lower() for p in ("discuss a project", "project discussion", "discuss about", "want to discuss")):
+            product_grounding_note += (
+                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and ask whether "
+                "they would like our team to contact them or arrange a demo, without repeating a long generic pitch.\n"
+            )
+
         user_content = (
             f"{context_block}\n"
             f"{conv_state_block}"
             f"=== [RECENT CONVERSATION] ===\n{formatted_history or 'No previous turns.'}\n\n"
+            f"{anti_repeat_note}"
+            f"{product_grounding_note}"
             f"=== [CURRENT USER QUERY] ===\n{text}"
         )
         if conversation_language and conversation_language in ("ta", "hi", "kn", "te"):
@@ -1284,7 +1429,7 @@ class AIService:
 
             for target_model in gemini_models:
                 try:
-                    config = self._build_gemini_config(target_model, system_prompt, max_tokens=120)
+                    config = self._build_gemini_config(target_model, system_prompt, max_tokens=100)
                     response = self.gemini_client.models.generate_content(
                         model=target_model,
                         contents=contents,
@@ -1587,6 +1732,26 @@ class AIService:
                     msg = f"I apologize, but that product is not available in our current offerings based on our active records for {org_name or 'our company'}."
                 return guardrail_service.validate_and_sanitize_response(msg)
 
+            # Extract actual company/product overview sentences from clean_context before falling back to apology
+            if any(w in txt_low for w in ["company", "about your", "who are you", "what do you do", "tell me about", "overview", "profile", "product", "products", "offer", "voice agent", "solutions"]):
+                _meta_skip = {
+                    "step", "stage", "chunks retrieved", "muri's goal", "conversation flow",
+                    "conversation script", "inbound muri rag", "learn industry, team and solution type.",
+                }
+                _comp_sents = []
+                for _ln in clean_context.splitlines():
+                    _s = re.sub(r'^[\-\*\•\d\.\s]+', '', _ln).strip()
+                    if not _s or len(_s) < 25:
+                        continue
+                    if _s.lower() in _meta_skip or _s.startswith("[") or "{" in _s:
+                        continue
+                    if any(k in _s.lower() for k in ("aminoid", "help with", "offer", "solution", "voice agent", "chatbot", "automation", "software", "business application", "website")):
+                        _comp_sents.append(clean_markdown_for_voice(_s))
+                        if len(_comp_sents) >= 2:
+                            break
+                if _comp_sents:
+                    return guardrail_service.validate_and_sanitize_response(" ".join(_comp_sents))
+
             if any(w in txt_low for w in ["department", "teacher", "doctor", "service", "specialist", "cost", "fee", "program", "about", "tell me"]):
                 if conversation_language == "ta":
                     msg = f"மன்னிக்கவும், {org_name or 'எங்க'} records-ல அந்த details இல்ல. நான் உங்களுக்கு வேற எப்படி help பண்ணலாம்?"
@@ -1628,6 +1793,16 @@ class AIService:
             default_apology = "క్షమించండి, ఆ సమాచారం మా సక్రియ రికార్డులలో అందుబాటులో లేదు. నేను మీకు ఎలా సహాయపడగలను?"
         else:
             default_apology = "I apologize, but that specific information is not available in our active records. How else may I assist you?"
+
+        # Response-quality anti-repeat guard: never repeat the exact same unavailable-records apology consecutively
+        if session_history:
+            for _prev in reversed(session_history):
+                if _prev.get("role") in ("model", "assistant") and _prev.get("text"):
+                    if "not available in our active records" in _prev["text"].lower():
+                        return guardrail_service.validate_and_sanitize_response(
+                            f"Could you share a bit more about what you're looking for at {org_name or 'our company'}—for example, our AI solutions, products, or scheduling a demo?"
+                        )
+                    break
 
         return guardrail_service.validate_and_sanitize_response(default_apology)
 
@@ -1706,24 +1881,12 @@ class AIService:
             # Exclude current user query from prior history if it was already appended
             prior_history = session_history[:-1] if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text) else session_history
             history_lines = []
-            for h in prior_history[-8:]:
+            for h in prior_history[-6:]:
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
                 history_lines.append(f"{role_label}: {h.get('text', '')}")
             formatted_history = "\n".join(history_lines)
 
-        conv_state_block = ""
-        if conversation_state:
-            collected = conversation_state.get("collected_fields") or {}
-            missing = conversation_state.get("missing_fields") or []
-            stage = conversation_state.get("current_stage") or "IDLE"
-            c_intent = conversation_state.get("current_intent") or intent
-            conv_state_block = (
-                f"=== [CONVERSATION STATE] ===\n"
-                f"Intent: {c_intent}\n"
-                f"Stage: {stage}\n"
-                f"Collected Information: {collected}\n"
-                f"Missing Information: {missing}\n\n"
-            )
+        conv_state_block = self._format_conv_state_block(conversation_state, intent)
 
         context_block = (
             f"=== [RAG CONTEXT (ACTIVE KNOWLEDGE BASE)] ===\n{clean_context}\n"
@@ -1731,10 +1894,43 @@ class AIService:
             "=== [RAG CONTEXT (ACTIVE KNOWLEDGE BASE)] ===\nNo specific knowledge base context found for this query.\n"
         )
 
+        anti_repeat_note = ""
+        last_ai_msg = ""
+        for h in reversed(prior_history):
+            if h.get("role") in ("model", "assistant") and h.get("text"):
+                last_ai_msg = h.get("text", "").strip()
+                break
+        if last_ai_msg or (conversation_state and (conversation_state.get("active_topic") or conversation_state.get("resolved_followup_context"))):
+            topic_anchor = (conversation_state or {}).get("active_topic") or (conversation_state or {}).get("previous_topic") or ""
+            followup_ctx = (conversation_state or {}).get("resolved_followup_context") or ""
+            anti_repeat_note = (
+                f"\n[ANTI-REPETITION RULE]: "
+                + (f"Your previous reply already said '{last_ai_msg[:120]}'. " if last_ai_msg else "")
+                + (f"Active topic is '{topic_anchor}'. " if topic_anchor else "")
+                + (f"Resolved follow-up context: {followup_ctx}. " if followup_ctx else "")
+                + "Do NOT repeat previous questions, do NOT restart greetings, and NEVER say 'How may I assist you today?' or 'How can I help you with our services?'. "
+                + "Interpret short follow-ups (features, pricing, demo, names, or clarifications) directly against the active discussion.\n"
+            )
+
+        product_grounding_note = ""
+        if clean_context and (intent in ("product_information", "product_inquiry", "pricing_inquiry") or any(w in (text or "").lower() for w in ("product", "products", "offer", "available", "recommend", "solution", "solutions"))):
+            product_grounding_note = (
+                "\n[STRICT KNOWLEDGE GROUNDING]: Answer directly using ONLY the products, features, availability, "
+                "and pricing explicitly stated in [RAG CONTEXT]. NEVER invent product names or offerings not present "
+                "in [RAG CONTEXT]. Keep your answer to 1-2 concise spoken sentences before asking one relevant follow-up question.\n"
+            )
+        if any(p in (text or "").lower() for p in ("discuss a project", "project discussion", "discuss about", "want to discuss")):
+            product_grounding_note += (
+                "\n[CONVERSATIONAL BREVITY]: Acknowledge their interest concisely in 1 sentence and ask whether "
+                "they would like our team to contact them or arrange a demo, without repeating a long generic pitch.\n"
+            )
+
         user_content = (
             f"{context_block}\n"
             f"{conv_state_block}"
             f"=== [RECENT CONVERSATION] ===\n{formatted_history or 'No previous turns.'}\n\n"
+            f"{anti_repeat_note}"
+            f"{product_grounding_note}"
             f"=== [CURRENT USER QUERY] ===\n{text}"
         )
         if conversation_language and conversation_language in ("ta", "hi", "kn", "te"):
@@ -1748,6 +1944,7 @@ class AIService:
         provider = self._get_provider()
         gemini_model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
         yielded_any_tokens = False
+        stream_deadline = time.monotonic() + 7.0
 
         try:
             # 1. xAI / Grok Streaming (primary when LLM_PROVIDER=xai)
@@ -1755,7 +1952,7 @@ class AIService:
                 xai_model = getattr(settings, "XAI_MODEL", "grok-beta") or "grok-beta"
                 messages = [{"role": "system", "content": system_prompt}]
                 if prior_history:
-                    for h in prior_history[-8:]:
+                    for h in prior_history[-6:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
                 messages.append({"role": "user", "content": user_content})
@@ -1764,7 +1961,7 @@ class AIService:
                         model=xai_model,
                         messages=messages,
                         temperature=0.2,
-                        max_tokens=120,
+                        max_tokens=65,
                         stream=True
                     )
                     token_count = 0
@@ -1786,24 +1983,29 @@ class AIService:
 
                 contents = []
                 if prior_history and not (len(prior_history) <= 1 and intent == "greeting"):
-                    for h in prior_history[-8:]:
+                    for h in prior_history[-6:]:
                         role = "model" if h.get("role") in ("model", "assistant") else "user"
                         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=h.get("text", ""))]))
 
                 contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_content)]))
 
                 for target_model in gemini_models:
-                    if yielded_any_tokens:
-                        return
+                    if yielded_any_tokens or time.monotonic() >= stream_deadline:
+                        break
+                    token_count = 0
+                    attempt_deadline = min(stream_deadline, time.monotonic() + 4.5)
                     try:
-                        config = self._build_gemini_config(target_model, system_prompt, max_tokens=120)
+                        logger.info(f"[GEMINI_MODEL_SELECTED] model={target_model} provider=gemini")
+                        config = self._build_gemini_config(target_model, system_prompt, max_tokens=65)
                         response_stream = self.gemini_client.models.generate_content_stream(
                             model=target_model,
                             contents=contents,
                             config=config
                         )
-                        token_count = 0
                         for response_chunk in response_stream:
+                            if token_count == 0 and time.monotonic() > attempt_deadline:
+                                logger.warning(f"[GEMINI STREAM TIMEOUT] First-token timeout (>4.5s) on '{target_model}'")
+                                break
                             if response_chunk.text:
                                 token_count += 1
                                 yielded_any_tokens = True
@@ -1813,8 +2015,10 @@ class AIService:
                                 )
                                 yield response_chunk.text
                         if token_count > 0:
+                            logger.info(f"[GEMINI_PROVIDER_RESULT] model={target_model} status=SUCCESS tokens={token_count}")
                             return
                     except Exception as e:
+                        logger.warning(f"[GEMINI_PROVIDER_RESULT] model={target_model} status=ERROR error={e}")
                         if token_count > 0 or yielded_any_tokens:
                             logger.info(f"[GEMINI STREAM] Model '{target_model}' stream completed with {token_count} tokens. Returning cleanly without duplicate failover.")
                             return
@@ -1826,7 +2030,7 @@ class AIService:
                 mistral_model = getattr(settings, "MISTRAL_MODEL", "mistral-tiny")
                 messages = [{"role": "system", "content": system_prompt}]
                 if session_history:
-                    for h in session_history[-8:]:
+                    for h in session_history[-6:]:
                         role = "assistant" if h.get("role") in ("model", "assistant") else "user"
                         messages.append({"role": role, "content": h.get("text", "")})
                 messages.append({"role": "user", "content": user_content})
@@ -1836,7 +2040,7 @@ class AIService:
                         model=mistral_model,
                         messages=messages,
                         temperature=0.1,
-                        max_tokens=120,
+                        max_tokens=65,
                         stream=True
                     )
                     token_count = 0
@@ -1856,6 +2060,23 @@ class AIService:
                     if token_count > 0 or yielded_any_tokens:
                         return
                     logger.warning(f"[MISTRAL STREAM WARNING] Mistral stream failed: {e}")
+
+            if not yielded_any_tokens:
+                if clean_context:
+                    rag_fb = self.generate_response(
+                        text, clean_context, session_history, intent, emotion,
+                        conversation_language=conversation_language,
+                        organization_id=organization_id,
+                        conversation_state=conversation_state,
+                    )
+                    if rag_fb and rag_fb.strip():
+                        logger.info("[LLM_RAG_FALLBACK] Using RAG-grounded synthesis after streaming providers yielded no tokens.")
+                        yield rag_fb.strip()
+                        return
+                logger.warning("[LLM_ALL_FAILED_FALLBACK] All streaming LLM providers failed/timed out; yielding honest recovery reply.")
+                org_suffix = f" for {org_name}" if org_name else ""
+                yield f"I'm having a brief delay reaching that information{org_suffix}. Could you please repeat your question?"
+                return
 
         except Exception as exc:
             if yielded_any_tokens:

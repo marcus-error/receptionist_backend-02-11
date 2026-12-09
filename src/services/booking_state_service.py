@@ -1783,7 +1783,8 @@ class BookingStateService:
         _FORBIDDEN_NAME_TOKENS = {
             "how", "much", "what", "which", "why", "where", "when",
             "can", "could", "would", "should",
-            "no", "nope", "not", "never", "yes", "yeah", "ok", "okay",
+            "no", "nope", "not", "never", "yes", "yeah", "ok", "okay", "sure", "alright", "fine",
+            "you", "me", "myself", "hello", "hi", "hey",
             "phone", "email", "mobile", "number", "doctor",
             "appointment", "booking", "schedule", "cancel", "reschedule",
             "website", "software", "demo", "none", "null", "undefined", "unknown",
@@ -2157,6 +2158,8 @@ class BookingStateService:
         for k in target_keys:
             if k in self._sessions:
                 sess = self._sessions[k]
+                if organization_id is not None and getattr(sess, "organization_id", None) not in (None, organization_id):
+                    continue
                 if conversation_id and not sess.conversation_id:
                     sess.conversation_id = conversation_id
                 if call_sid and not sess.call_sid:
@@ -4010,7 +4013,10 @@ class BookingStateService:
             for pat in doc_patterns:
                 for doc_m in re.finditer(pat, txt_doc_scan):
                     cand_text = doc_m.group(1).title().strip()
-                    cand_tokens = [w for w in cand_text.lower().split() if w not in stop_words]
+                    # Never interpret time expressions (e.g. '11AM', '11:00 AM', '11') or pure digits as a doctor/staff entity
+                    if re.fullmatch(r'\d{1,2}(?::\d{2})?\s*(?:am|pm)?', cand_text, re.I) or re.search(r'\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b', cand_text, re.I):
+                        continue
+                    cand_tokens = [w for w in cand_text.lower().split() if w not in stop_words and not re.fullmatch(r'\d+(?::\d+)?(?:am|pm)?', w, re.I)]
                     if cand_tokens and not any(sw == cand_text.lower() for sw in stop_words):
                         cand_clean_title = " ".join(cand_tokens).title()
                         if is_phrase_negated(cand_clean_title, text):
@@ -4162,6 +4168,15 @@ class BookingStateService:
             }
             if candidate and (candidate.lower().strip() in _COMM_KEYWORDS or any(w in candidate.lower().split() for w in ["phone", "telephone", "mobile", "email", "whatsapp"])):
                 candidate = None
+            if candidate and (re.fullmatch(r'\d{1,2}(?::\d{2})?\s*(?:am|pm)?', candidate.strip(), re.I) or re.search(r'\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b', candidate.strip(), re.I)):
+                candidate = None
+            _is_demo_workflow = (
+                getattr(session, "booking_type", None) in ("SALES_DEMO", "BUSINESS_CONSULTATION")
+                or getattr(session, "business_type", None) == "SOFTWARE"
+                or getattr(session, "workflow_type", None) == "SALES_DEMO"
+            )
+            if _is_demo_workflow and session.state == BookingState.WAITING_FOR_TIME:
+                _skip_doctor_extraction = True
             if candidate and not _skip_doctor_extraction:
                 from src.services.entity_validation_service import entity_validation_service
                 org_id = getattr(session, "organization_id", 1) or 1
@@ -4367,7 +4382,12 @@ class BookingStateService:
             or re.search(r'\d{5,}', txt_lower)
         )
 
-        _skip_date_extraction = (is_in_customer_detail_state and not is_explicit_reschedule and session.date is not None) or (has_contact_detail_content and not is_explicit_reschedule)
+        _has_name_statement = bool(re.search(r'\b(?:my\s+(?:full\s+|first\s+|last\s+)?name\s+is|call\s+me|correct\s+name\s+is|change\s+my\s+name)\b', txt_lower))
+        _has_date_cue = any(w in txt_lower for w in ("tomorrow", "today", "date", "day after", "appointment on", "schedule on", "book on", "on sunday", "for sunday", "on monday", "for monday", "on tuesday", "for tuesday", "on wednesday", "for wednesday", "on thursday", "for thursday", "on friday", "for friday", "on saturday", "for saturday"))
+        _is_pure_name_turn = (_has_name_statement and not is_explicit_reschedule and not _has_date_cue) or (
+            session.state in (BookingState.COLLECTING_PATIENT_NAME, BookingState.WAITING_FOR_PATIENT_NAME) and not _has_date_cue
+        )
+        _skip_date_extraction = (is_in_customer_detail_state and not is_explicit_reschedule and session.date is not None) or (has_contact_detail_content and not is_explicit_reschedule) or _is_pure_name_turn
         _skip_time_extraction = (is_in_customer_detail_state and not is_explicit_reschedule and session.time is not None) or (has_contact_detail_content and not is_explicit_reschedule)
 
         extracted_date = None
@@ -4711,6 +4731,10 @@ class BookingStateService:
                             if is_correction:
                                 logger.info(f"[NAME_CORRECTION] Correcting patient_name from '{session.patient_name}' to '{cand_exp}'")
                                 session.booking_data["name_just_corrected"] = True
+                                old_day = (session.patient_name or "").strip().lower()
+                                if old_day in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday") and session.date and old_day in str(session.date).lower():
+                                    session.date = None
+                                    session.booking_data.pop("date", None)
                             session.patient_name = cand_exp
                             session.caller_name = cand_exp
                             session.booking_data["patient_name"] = cand_exp
@@ -4776,7 +4800,7 @@ class BookingStateService:
                         logger.info(f"[BOOKING_VALIDATION] call_id={call_id} field=patient_name value='{raw_name}' is_valid=False reason='invalid_person_name'")
                 elif (not session.patient_name or session.last_asked_field == "patient_name") and (session.state in (BookingState.WAITING_FOR_PATIENT_NAME, BookingState.COLLECTING_PATIENT_NAME) or session.last_asked_field == "patient_name"):
                     # When system explicitly asked for name, strip conversational prefix cleanly
-                    cleaned = re.sub(r'^(?:(?:sure|yes|yeah|ok|okay|hi|hello|hey|good\s+(?:morning|afternoon|evening)|well|actually)\s*,?\s*)*(?:it\'s|its|it\s+is|this\s+is|i\s+am|i\'m|my\s+(?:full\s+|first\s+|last\s+)?name\s+(?:is|was)|my\s+name|name\s+(?:is|was)|you\s+can\s+call\s+me|call\s+me|என்(?:னோட|னுடைய)?\s*(?:பெயர்|பேரு|full\s*name)|en\s*(?:noda)?\s*(?:peru|peyar|name)|mera\s+naam)?\s*,?\s*', '', text, flags=re.IGNORECASE).strip()
+                    cleaned = re.sub(r'^(?:\b(?:sure|yes|yeah|okay|ok|hi|hello|hey|good\s+(?:morning|afternoon|evening)|well|actually)\b\s*,?\s*)*(?:\b(?:it\'s|its|it\s+is|this\s+is|i\s+am|i\'m|my\s+(?:full\s+|first\s+|last\s+)?name\s+(?:is|was)|my\s+name|name\s+(?:is|was)|you\s+can\s+call\s+me|call\s+me)\b|என்(?:னோட|னுடைய)?\s*(?:பெயர்|பேரு|full\s*name)|en\s*(?:noda)?\s*(?:peru|peyar|name)|mera\s+naam)?\s*,?\s*', '', text, flags=re.IGNORECASE).strip()
                     cleaned = re.sub(r'[,;]?\s*(?:and|&)?\s*(?:i\s+want|want\s+to|book|need|schedule|with|for|my\s+email|my\s+mail|my\s+phone|my\s+number|my\s+mobile|email|mail|phone|number|mobile).*$', '', cleaned, flags=re.IGNORECASE).strip()
                     cleaned = re.sub(r'[^\w\s\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF]', '', cleaned).strip()
                     cleaned = re.sub(_name_suffix_pattern, '', cleaned, flags=re.IGNORECASE).strip()
@@ -4861,9 +4885,20 @@ class BookingStateService:
 
         # 6. Contact Phone Number Extraction
         spoken_phone = self.parse_spoken_phone_number(text)
+        raw_digits = re.sub(r'\D', '', text)
+        _explicit_phone_turn = (
+            session.state in (BookingState.COLLECTING_PHONE, BookingState.WAITING_FOR_CONTACT)
+            or getattr(session, "last_asked_field", "") == "contact_number"
+            or any(w in txt_lower for w in ["phone", "mobile", "number"])
+        )
+        if not spoken_phone and _explicit_phone_turn and 5 <= len(raw_digits) < 10:
+            session.booking_data["invalid_phone_attempt"] = len(raw_digits)
+            session.contact_number = None
         if spoken_phone:
+            session.booking_data.pop("invalid_phone_attempt", None)
             if not session.contact_number or session.contact_number == "Unknown" or session.state in (BookingState.WAITING_FOR_CONFIRMATION, BookingState.COLLECTING_PHONE, BookingState.WAITING_FOR_CONTACT) or any(w in txt_lower for w in ["phone", "mobile", "number", "change"]):
                 logger.info(f"[BOOKING_EXTRACTION] call_id={call_id} field=contact_number raw_value='{text}' extracted_value='{spoken_phone}'")
+                session.booking_data["raw_phone_transcript"] = text
                 session.contact_number = spoken_phone
                 session.field_status["contact_number"] = "COLLECTED"
                 session.booking_data["contact_number_status"] = "COLLECTED"
@@ -5005,6 +5040,23 @@ class BookingStateService:
             "i don't want any appointment", "dont want any appointment", "no appointment needed",
             "no scheduling", "don't schedule", "dont schedule"
         ]
+        _NON_BOOKING_INTENTS = {
+            "erp_inquiry", "hrms_inquiry", "pricing_inquiry", "technical_question",
+            "product_information", "product_inquiry", "product_service_query",
+            "service_information", "company_information", "organization_information",
+            "connection_reassurance", "greeting",
+        }
+        _topic_correction = (
+            any(w in txt_lower for w in ["erp", "hrms", "payroll", "voice agent", "crm", "software", "product", "products"])
+            and not any(w in txt_lower for w in ["book", "schedule", "appointment", "demo"])
+        )
+        if current_intent in _NON_BOOKING_INTENTS or _topic_correction:
+            # Suspend stale booking collection without erasing already-collected valid customer contact fields
+            session.booking_consent = False
+            if session.state == BookingState.BOOKING_STARTED or not (session.date or session.time):
+                session.state = BookingState.IDLE
+            return True
+
         if current_intent in ("demo_rejection", "appointment_cancellation") or any(phrase in txt_lower for phrase in _CANCEL_PHRASES):
             session.reset()
             session.booking_rejected = True
@@ -6466,9 +6518,17 @@ class BookingStateService:
                     else:
                         r = "Could you share your 10-digit phone number?"
             elif field == "date" and is_exact_repeat:
+                session._consecutive_time_prompt_count = 0
                 r = "Could you please share which date works best for you, like today or tomorrow?"
             elif field == "time" and is_exact_repeat:
-                r = "Which time slot would work best for you?"
+                time_repeats = getattr(session, "_consecutive_time_prompt_count", 0) + 1
+                session._consecutive_time_prompt_count = time_repeats
+                if time_repeats >= 2:
+                    r = "I didn't catch the time — would 9:00 AM, 9:30 AM, or 10:00 AM tomorrow work for you?"
+                else:
+                    r = "Which time slot would work best for you?"
+            elif field != "time":
+                session._consecutive_time_prompt_count = 0
 
         session._recent_ai_prompts.append(r)
         if len(session._recent_ai_prompts) > 6:
@@ -7405,6 +7465,27 @@ class BookingStateService:
                 session.doctor_id = None
                 session.doctor_locked = False
                 session.booking_data.pop("user_requested_entity_term", None)
+                _is_demo_unv = (
+                    getattr(session, "booking_type", None) in ("SALES_DEMO", "BUSINESS_CONSULTATION")
+                    or getattr(session, "business_type", None) == "SOFTWARE"
+                    or getattr(session, "workflow_type", None) == "SALES_DEMO"
+                )
+                if _is_demo_unv:
+                    if not session.date:
+                        session.state = BookingState.WAITING_FOR_DATE
+                        session.last_asked_field = "date"
+                        resp = "Which date would you like to schedule the demo for?"
+                    elif not session.time:
+                        session.state = BookingState.WAITING_FOR_TIME
+                        session.last_asked_field = "time"
+                        resp = "Our demo slots are available at 9:30 AM, 11:00 AM, 2:00 PM, and 4:00 PM. Which time works best for you?"
+                    else:
+                        session.state = BookingState.COLLECTING_PATIENT_NAME
+                        session.last_asked_field = "patient_name"
+                        resp = "May I have your full name, please?"
+                    self._log_conversation_turn(session, text, resp, "demo_workflow_recovery", state_before=state_before)
+                    return _ret(resp)
+
                 session.state = BookingState.WAITING_FOR_DOCTOR
                 session.last_asked_field = "doctor"
 
@@ -7730,6 +7811,18 @@ class BookingStateService:
         # Target label for date/time prompts (doctor, service, product, or department)
         target_label = session.service or session.doctor or session.department or "consultation"
 
+        # Incomplete name starter (e.g. "I am" / "I'm" / "My name is") must stay in COLLECTING_PATIENT_NAME
+        _clean_incomplete_name = re.sub(r'[.!?,]+$', '', txt_lower).strip()
+        if _clean_incomplete_name in ("i am", "im", "i'm", "my name", "my name is", "this is", "call me") and (
+            session.state in (BookingState.COLLECTING_PATIENT_NAME, BookingState.WAITING_FOR_PATIENT_NAME, BookingState.BOOKING_STARTED)
+            or getattr(session, "last_asked_field", "") == "patient_name"
+        ):
+            session.state = BookingState.COLLECTING_PATIENT_NAME
+            session.last_asked_field = "patient_name"
+            resp = "Take your time. Could you please tell me your full name?"
+            self._log_conversation_turn(session, text, resp, "incomplete_name_reassurance", state_before=state_before)
+            return _ret(resp)
+
         # STEP 2: Date Check
         if not session.date:
             session.state = BookingState.WAITING_FOR_DATE
@@ -8010,6 +8103,7 @@ class BookingStateService:
                     return _ret(resp)
                 else:
                     session.availability_verified = True
+                    session.booking_data["availability_explicitly_confirmed"] = bool(verif.is_checked and verif.is_available is True)
             except Exception as exc:
                 logger.warning(f"Live slot check during booking turn failed: {exc}")
                 session.availability_verified = False
@@ -8037,7 +8131,9 @@ class BookingStateService:
                 (state_before and state_before.get("state") in (BookingState.COLLECTING_PATIENT_NAME, BookingState.WAITING_FOR_PATIENT_NAME, BookingState.WAITING_FOR_NAME))
                 or (state_before and state_before.get("last_asked_field") == "patient_name")
             )
-            if was_waiting_name and text.strip() and not any(w in txt_lower for w in ["book", "appointment", "schedule", "demo"]):
+            _short_ack_words = {"yes", "yeah", "yep", "ok", "okay", "sure", "you", "me", "myself", "alright", "fine"}
+            _clean_ack = re.sub(r'[.!?,]+$', '', txt_lower).strip()
+            if was_waiting_name and text.strip() and _clean_ack not in _short_ack_words and not any(w in txt_lower for w in ["book", "appointment", "schedule", "demo"]):
                 if lang in ("ta", "tanglish", "ta_mix"):
                     resp = "மன்னிக்கவும், உங்க பெயர் தெளிவாகக் கேட்கவில்லை. தயவுசெய்து உங்கள் பெயரை மீண்டும் சொல்ல முடியுமா?"
                 elif lang == "hi":
@@ -8062,16 +8158,16 @@ class BookingStateService:
                 else:
                     resp = "Could you please tell me your full name for the booking?"
             else:
-                if session.availability_verified:
+                if session.availability_verified and session.booking_data.get("availability_explicitly_confirmed"):
                     if for_other:
                         resp = f"{session.time} is available {target_str} on {session.date}. May I please have your {rel}'s full name for the booking?"
                     else:
                         resp = f"{session.time} is available {target_str} on {session.date}. May I please have your full name for the booking?"
                 else:
                     if for_other:
-                        resp = f"May I please have your {rel}'s full name for the booking?"
+                        resp = f"Got it, {session.date} at {session.time}. May I please have your {rel}'s full name for the booking?"
                     else:
-                        resp = "Could you please tell me your full name for the booking?"
+                        resp = f"Got it, {session.date} at {session.time}. May I please have your full name for the booking?"
             if lang in ("ta", "tanglish", "ta_mix"):
                 target_ta = session.doctor or session.service or "appointment"
                 if session.availability_verified:
@@ -8113,13 +8209,10 @@ class BookingStateService:
             and (not session.booking_data.get("trunk_did") or session.caller_phone.lstrip('+').lstrip('0') != session.booking_data.get("trunk_did").lstrip('+').lstrip('0'))
             )
 
-            # Auto-assign caller_phone to contact_number so it does not loop
-            if caller_phone_avail and not session.contact_number:
-                session.contact_number = session.caller_phone
-                session.booking_data["caller_id_confirmed"] = True
+            # Never auto-assign caller_phone into contact_number without explicit caller confirmation
 
             # If incoming caller ID is available, use it as a suggested phone number, but confirm it with customer
-            if caller_phone_avail and not session.booking_data.get("caller_id_suggested") and not session.contact_number:
+            if caller_phone_avail and not was_waiting_phone and not session.booking_data.get("caller_id_suggested") and not session.contact_number:
                 session.booking_data["caller_id_suggested"] = True
                 if lang in ("ta", "tanglish", "ta_mix"):
                     resp = f"நன்றி, {first_name}. நீங்க {session.caller_phone} எண்ணிலிருந்து அழைக்கிறீர்கள். இதையே பயன்படுத்தலாமா, அல்லது வேறு தொடர்பு எண் உள்ளதா?" if first_name else f"நீங்க {session.caller_phone} எண்ணிலிருந்து அழைக்கிறீர்கள். இதையே பயன்படுத்தலாமா, அல்லது வேறு தொடர்பு எண் உள்ளதா?"
@@ -8358,8 +8451,12 @@ class BookingStateService:
             k: v for k, v in session.collected_fields.items()
             if fields_before.get(k) != v
         }
+        for ck, cv in changed_fields.items():
+            logger.info(f"[BOOKING_FIELD_EXTRACTED] call_id={session.call_sid} field={ck} value='{cv}'")
         sb_intent = state_before.get("current_intent") if state_before else session.current_intent
         sb_stage = state_before.get("current_stage") if state_before else session.current_stage
+        if sb_stage and sb_stage != session.state:
+            logger.info(f"[BOOKING_STATE_ADVANCED] call_id={session.call_sid} prev_state={sb_stage} next_state={session.state}")
         sb_collected = state_before.get("collected_fields") if state_before else session.collected_fields
 
         logger.info(

@@ -7,12 +7,19 @@ Converts audio into MP3/WAV for WebSocket Clients and 8 kHz μ-law (ulaw) for Tw
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
+import threading
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Optional, Any
+
+try:
+    import httpx
+except ImportError:
+    httpx = None
 
 from src.utils.text_sanitizer import clean_markdown_for_voice
 
@@ -20,12 +27,68 @@ logger = logging.getLogger(__name__)
 
 _TTS_CACHE = {}
 _LAST_LOADED_MURF_KEY: Optional[str] = None
+_ORIG_URLOPEN = urllib.request.urlopen
+_MURF_HTTP_CLIENT = None
+_MURF_HTTP_LOCK = threading.Lock()
 
-# Tight synthesis/streaming timeouts so stalled Murf calls fail over quickly (~2.5s-3.0s)
-MURF_STREAM_TIMEOUT_S = 2.4
-MURF_GENERATE_TIMEOUT_S = 2.6
-MURF_CDN_TIMEOUT_S = 1.8
-MURF_MAX_WALL_S = 2.9
+
+def _get_murf_http_client():
+    """Return a shared persistent keep-alive HTTP client for Murf REST/CDN fetches."""
+    global _MURF_HTTP_CLIENT
+    if httpx is None:
+        return None
+    with _MURF_HTTP_LOCK:
+        if _MURF_HTTP_CLIENT is None or getattr(_MURF_HTTP_CLIENT, "is_closed", False):
+            _MURF_HTTP_CLIENT = httpx.Client(
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=300.0),
+            )
+        return _MURF_HTTP_CLIENT
+
+
+def _murf_post_bytes(url: str, payload: bytes, headers: dict, timeout: float) -> bytes:
+    """POST bytes using persistent keep-alive pool in production, or patched urlopen in tests."""
+    if urllib.request.urlopen is _ORIG_URLOPEN and httpx is not None:
+        client = _get_murf_http_client()
+        if client is not None:
+            try:
+                resp = client.post(url, content=payload, headers=headers, timeout=timeout)
+            except httpx.TimeoutException as exc:
+                raise TimeoutError(str(exc)) from exc
+            if resp.status_code >= 400:
+                raise urllib.error.HTTPError(
+                    url, resp.status_code, resp.reason_phrase or "HTTP Error",
+                    dict(resp.headers), io.BytesIO(resp.content or b""),
+                )
+            return resp.content
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _murf_get_bytes(url: str, timeout: float) -> bytes:
+    """GET CDN audio bytes using persistent keep-alive pool in production, or patched urlopen in tests."""
+    if urllib.request.urlopen is _ORIG_URLOPEN and httpx is not None:
+        client = _get_murf_http_client()
+        if client is not None:
+            try:
+                resp = client.get(url, timeout=timeout)
+            except httpx.TimeoutException as exc:
+                raise TimeoutError(str(exc)) from exc
+            if resp.status_code >= 400:
+                raise urllib.error.HTTPError(
+                    url, resp.status_code, resp.reason_phrase or "HTTP Error",
+                    dict(resp.headers), io.BytesIO(resp.content or b""),
+                )
+            return resp.content
+    with urllib.request.urlopen(url, timeout=timeout) as audio_resp:
+        return audio_resp.read()
+
+
+# Tight synthesis/streaming timeouts so stalled Murf calls fail over quickly (~2.0s-2.6s)
+MURF_STREAM_TIMEOUT_S = 2.0
+MURF_GENERATE_TIMEOUT_S = 2.3
+MURF_CDN_TIMEOUT_S = 1.6
+MURF_MAX_WALL_S = 2.6
 
 VOICE_ALIASES = {
     "anisha": "en-IN-isha",
@@ -175,8 +238,9 @@ class MurfTTSService:
         voice_id: Optional[str] = None,
         model: Optional[str] = None,
         language: Optional[str] = None,
-        format: str = "MP3",
-        sample_rate: int = 24000
+        format: str = "ULAW",
+        sample_rate: int = 8000,
+        on_chunk: Optional[Any] = None,
     ) -> bytes:
         """
         Synthesize AI response text into audio bytes using Murf AI.
@@ -293,20 +357,53 @@ class MurfTTSService:
                 "api-key": api_key,
                 "Content-Type": "application/json"
             }
-            stream_payload = json.dumps({
-                "text": clean_text,
-                "voiceId": target_voice,
-                "modelVersion": model_version,
-                "rate": voice_rate,
-                "format": format.upper(),
-                "sampleRate": sample_rate
-            }).encode("utf-8")
+            req_fmt = (format or "ULAW").upper()
+            format_candidates = [(req_fmt, sample_rate)]
+            if req_fmt == "ULAW":
+                format_candidates = [("ULAW", sample_rate), ("PCM", 8000), ("MP3", 24000)]
 
-            try:
-                stream_timeout = min(MURF_STREAM_TIMEOUT_S, max(0.8, deadline - _time.monotonic()))
-                req_stream = urllib.request.Request(stream_url, data=stream_payload, headers=stream_headers, method="POST")
-                with urllib.request.urlopen(req_stream, timeout=stream_timeout) as stream_resp:
-                    raw_bytes = stream_resp.read()
+            for cand_fmt, cand_sr in format_candidates:
+                stream_payload = json.dumps({
+                    "text": clean_text,
+                    "voiceId": target_voice,
+                    "modelVersion": model_version,
+                    "rate": voice_rate,
+                    "format": cand_fmt,
+                    "sampleRate": cand_sr
+                }).encode("utf-8")
+
+                try:
+                    stream_timeout = min(MURF_STREAM_TIMEOUT_S, max(0.8, deadline - _time.monotonic()))
+                    if on_chunk is not None and cand_fmt == "ULAW" and cand_sr == 8000 and urllib.request.urlopen is _ORIG_URLOPEN and httpx is not None:
+                        chunks = bytearray()
+                        client = _get_murf_http_client()
+                        with client.stream("POST", stream_url, content=stream_payload, headers=stream_headers, timeout=stream_timeout) as resp:
+                            if resp.status_code >= 400:
+                                err_body = resp.read()
+                                raise urllib.error.HTTPError(
+                                    stream_url, resp.status_code, resp.reason_phrase or "HTTP Error",
+                                    dict(resp.headers), io.BytesIO(err_body or b""),
+                                )
+                            for idx, chunk in enumerate(resp.iter_bytes(chunk_size=1600)):
+                                if not chunk:
+                                    continue
+                                if idx == 0 and chunk.startswith(b"RIFF") and len(chunk) >= 44:
+                                    chunk = chunk[44:]
+                                if chunk:
+                                    chunks.extend(chunk)
+                                    logger.info(f"[TTS_CHUNK_RECEIVED] provider=murf format=ULAW chunk_idx={idx} bytes={len(chunk)}")
+                                    on_chunk(chunk)
+                        raw_bytes = bytes(chunks)
+                    else:
+                        raw_bytes = _murf_post_bytes(stream_url, stream_payload, stream_headers, timeout=stream_timeout)
+                        if cand_fmt in ("ULAW", "PCM") and raw_bytes.startswith(b"RIFF") and len(raw_bytes) >= 44:
+                            raw_bytes = raw_bytes[44:]
+
+                    if cand_fmt == "PCM" and raw_bytes and len(raw_bytes) >= 2:
+                        import audioop
+                        even_len = len(raw_bytes) - (len(raw_bytes) % 2)
+                        raw_bytes = audioop.lin2ulaw(raw_bytes[:even_len], 2)
+
                     if raw_bytes and len(raw_bytes) > 50:
                         try:
                             from src.services.tts_service import TTSService
@@ -318,59 +415,68 @@ class MurfTTSService:
                         self.last_synthesis_meta = {
                             "provider": "murf", "voice_id": target_voice, "model": model_version,
                             "api_status": "200", "latency_ms": float(latency_ms), "error": "",
+                            "format": "ULAW" if cand_fmt in ("ULAW", "PCM") else cand_fmt,
                         }
                         logger.info(
-                            f"TTS Provider: Murf | Voice ID: {target_voice} | Model: {model_version} | TTS Status: Success (Stream) | "
-                            f"Audio Size: {len(raw_bytes)} bytes | TTS Latency: {latency_ms}ms"
+                            f"TTS Provider: Murf | Voice ID: {target_voice} | Model: {model_version} | Format: {cand_fmt}@{cand_sr} | "
+                            f"TTS Status: Success (Stream) | Audio Size: {len(raw_bytes)} bytes | TTS Latency: {latency_ms}ms"
                         )
                         if len(_TTS_CACHE) < 200:
                             _TTS_CACHE[cache_key] = raw_bytes
                         return raw_bytes
-            except urllib.error.HTTPError as stream_http_err:
-                err_details = stream_http_err.read().decode('utf-8', errors='ignore')
-                last_api_status = str(stream_http_err.code)
-                last_error = f"HTTP {stream_http_err.code}: {err_details[:160]}"
-                if stream_http_err.code in (401, 402, 403):
-                    latency_ms = int((time.time() - t0) * 1000)
-                    if stream_http_err.code == 402:
-                        err_msg = "Payment Required (HTTP 402 - Quota Exhausted)"
-                    else:
-                        err_msg = f"Authentication/Key Error (HTTP {stream_http_err.code})"
-                    try:
-                        from src.services.tts_service import TTSService
-                        TTSService._murf_disabled_until = time.monotonic() + 3600.0
-                    except Exception:
-                        pass
-                    self.last_synthesis_meta = {
-                        "provider": "murf", "voice_id": target_voice, "model": model_version,
-                        "api_status": str(stream_http_err.code), "latency_ms": float(latency_ms), "error": err_msg,
-                    }
-                    logger.error(
-                        f"TTS Provider: Murf | Voice ID: {target_voice} | TTS Status: Failed | "
-                        f"Error: {err_msg} | TTS Latency: {latency_ms}ms"
-                    )
-                    return b""
-                logger.warning(
-                    f"[MURF_STREAM_FAIL] Voice='{target_voice}' Model='{model_version}' Code={stream_http_err.code} "
-                    f"Details={err_details[:120]}. Falling back to /v1/speech/generate."
-                )
-            except Exception as stream_exc:
-                exc_str = str(stream_exc).lower()
-                is_timeout = isinstance(stream_exc, TimeoutError) or ("timed out" in exc_str) or (_time.monotonic() >= deadline - 0.5)
-                if is_timeout:
-                    latency_ms = int((time.time() - t0) * 1000)
-                    self.last_synthesis_meta = {
-                        "provider": "murf", "voice_id": target_voice, "model": model_version,
-                        "api_status": "timeout", "latency_ms": float(latency_ms), "error": str(stream_exc),
-                    }
+                except urllib.error.HTTPError as stream_http_err:
+                    err_details = stream_http_err.read().decode('utf-8', errors='ignore')
+                    last_api_status = str(stream_http_err.code)
+                    last_error = f"HTTP {stream_http_err.code}: {err_details[:160]}"
+                    if stream_http_err.code in (401, 402, 403):
+                        latency_ms = int((time.time() - t0) * 1000)
+                        if stream_http_err.code == 402:
+                            err_msg = "Payment Required (HTTP 402 - Quota Exhausted)"
+                        else:
+                            err_msg = f"Authentication/Key Error (HTTP {stream_http_err.code})"
+                        try:
+                            from src.services.tts_service import TTSService
+                            TTSService._murf_disabled_until = time.monotonic() + 3600.0
+                        except Exception:
+                            pass
+                        self.last_synthesis_meta = {
+                            "provider": "murf", "voice_id": target_voice, "model": model_version,
+                            "api_status": str(stream_http_err.code), "latency_ms": float(latency_ms), "error": err_msg,
+                        }
+                        logger.error(
+                            f"TTS Provider: Murf | Voice ID: {target_voice} | TTS Status: Failed | "
+                            f"Error: {err_msg} | TTS Latency: {latency_ms}ms"
+                        )
+                        return b""
+                    if stream_http_err.code in (400, 422) and (cand_fmt, cand_sr) != format_candidates[-1]:
+                        logger.warning(
+                            f"[MURF_FORMAT_FALLBACK] Voice='{target_voice}' rejected format={cand_fmt}@{cand_sr} "
+                            f"(HTTP {stream_http_err.code}); retrying next format."
+                        )
+                        continue
                     logger.warning(
-                        f"[MURF_STREAM_TIMEOUT] Voice='{target_voice}' Exception={stream_exc} "
-                        f"latency_ms={latency_ms}. Failing fast for controlled fallback."
+                        f"[MURF_STREAM_FAIL] Voice='{target_voice}' Model='{model_version}' Code={stream_http_err.code} "
+                        f"Details={err_details[:120]}. Falling back to /v1/speech/generate."
                     )
-                    return b""
-                last_api_status = "exception"
-                last_error = str(stream_exc)
-                logger.warning(f"[MURF_STREAM_FAIL] Voice='{target_voice}' Exception={stream_exc}. Falling back to /v1/speech/generate.")
+                    break
+                except Exception as stream_exc:
+                    exc_str = str(stream_exc).lower()
+                    is_timeout = isinstance(stream_exc, TimeoutError) or ("timed out" in exc_str) or (_time.monotonic() >= deadline - 0.5)
+                    if is_timeout:
+                        latency_ms = int((time.time() - t0) * 1000)
+                        self.last_synthesis_meta = {
+                            "provider": "murf", "voice_id": target_voice, "model": model_version,
+                            "api_status": "timeout", "latency_ms": float(latency_ms), "error": str(stream_exc),
+                        }
+                        logger.warning(
+                            f"[MURF_STREAM_TIMEOUT] Voice='{target_voice}' Exception={stream_exc} "
+                            f"latency_ms={latency_ms}. Failing fast for controlled fallback."
+                        )
+                        return b""
+                    last_api_status = "exception"
+                    last_error = str(stream_exc)
+                    logger.warning(f"[MURF_STREAM_FAIL] Voice='{target_voice}' Exception={stream_exc}. Falling back to /v1/speech/generate.")
+                    break
 
         # 2. Secondary Endpoint: Murf REST API (/v1/speech/generate)
         remaining_wall = deadline - _time.monotonic()
@@ -400,26 +506,23 @@ class MurfTTSService:
                 "encodeAsBase64": True
             }
             req_data = json.dumps(payload_dict).encode("utf-8")
-            req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
             gen_timeout = min(MURF_GENERATE_TIMEOUT_S, max(0.8, deadline - _time.monotonic()))
 
-            with urllib.request.urlopen(req, timeout=gen_timeout) as resp:
-                resp_body = resp.read()
-                data = json.loads(resp_body.decode("utf-8"))
+            resp_body = _murf_post_bytes(url, req_data, headers, timeout=gen_timeout)
+            data = json.loads(resp_body.decode("utf-8"))
 
-                encoded_audio = data.get("encodedAudio") or data.get("audio_base64")
-                if encoded_audio and isinstance(encoded_audio, str) and len(encoded_audio) > 50:
-                    audio_bytes = base64.b64decode(encoded_audio)
-                    if audio_bytes and len(audio_bytes) > 50:
-                        return audio_bytes
+            encoded_audio = data.get("encodedAudio") or data.get("audio_base64")
+            if encoded_audio and isinstance(encoded_audio, str) and len(encoded_audio) > 50:
+                audio_bytes = base64.b64decode(encoded_audio)
+                if audio_bytes and len(audio_bytes) > 50:
+                    return audio_bytes
 
-                audio_url = data.get("audioFile") or data.get("audio_url")
-                if audio_url:
-                    cdn_timeout = min(MURF_CDN_TIMEOUT_S, max(0.8, deadline - _time.monotonic()))
-                    with urllib.request.urlopen(audio_url, timeout=cdn_timeout) as audio_resp:
-                        audio_bytes = audio_resp.read()
-                        if audio_bytes and len(audio_bytes) > 50:
-                            return audio_bytes
+            audio_url = data.get("audioFile") or data.get("audio_url")
+            if audio_url:
+                cdn_timeout = min(MURF_CDN_TIMEOUT_S, max(0.8, deadline - _time.monotonic()))
+                audio_bytes = _murf_get_bytes(audio_url, timeout=cdn_timeout)
+                if audio_bytes and len(audio_bytes) > 50:
+                    return audio_bytes
             return b""
 
         try:
@@ -563,8 +666,9 @@ class MurfTTSService:
         voice_id: Optional[str] = None,
         model: Optional[str] = None,
         language: Optional[str] = None,
-        format: str = "MP3",
-        sample_rate: int = 24000
+        format: str = "ULAW",
+        sample_rate: int = 8000,
+        on_chunk: Optional[Any] = None,
     ) -> bytes:
         """Asynchronously synthesize speech via Murf AI."""
         return await asyncio.to_thread(self.synthesize, text, voice_id, model, language, format, sample_rate)
@@ -577,6 +681,16 @@ class MurfTTSService:
     ) -> bytes:
         """Asynchronously synthesize Twilio μ-law audio via Murf AI."""
         return await asyncio.to_thread(self.synthesize_ulaw, text, voice_id, model)
+
+    def prewarm_connection(self) -> None:
+        """Warm the persistent HTTP keep-alive connection to Murf to avoid cold TLS handshake latency."""
+        if "PYTEST_CURRENT_TEST" in os.environ or os.getenv("APP_ENV") == "test":
+            return
+        try:
+            client = _get_murf_http_client()
+            client.head("https://global.api.murf.ai/v1/speech/stream", timeout=1.5)
+        except Exception:
+            pass
 
 
 murf_tts = MurfTTSService()

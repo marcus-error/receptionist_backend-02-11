@@ -282,3 +282,99 @@ class TestCallRecordingQualityPipeline:
                 enh_rms = np.sqrt(np.mean(enh_samples ** 2))
 
             assert enh_rms > orig_rms, f"Expected enhanced RMS ({enh_rms}) > orig RMS ({orig_rms})"
+
+
+def test_recording_service_list_converts_utc_to_ist_once_for_inbound_outbound_and_handles_missing():
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.config.database import Base
+    from src.models.call_log import CallLog, CallType
+    from src.services.recording_service import RecordingService, _to_ist_datetime
+
+    # 1. Direct timezone helper: naive UTC, aware UTC, and already-IST never double-convert
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    naive_utc = datetime(2026, 12, 7, 11, 29, 46)
+    aware_utc = datetime(2026, 12, 7, 11, 29, 46, tzinfo=timezone.utc)
+    already_ist = datetime(2026, 12, 7, 16, 59, 46, tzinfo=ist_tz)
+    assert _to_ist_datetime(naive_utc).strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-07 16:59:46+0530"
+    assert _to_ist_datetime(aware_utc).strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-07 16:59:46+0530"
+    assert _to_ist_datetime(already_ist).strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-07 16:59:46+0530"
+    assert _to_ist_datetime(None) is None
+
+    # 2. Full DB query verification across inbound, outbound, newly added, and missing-timestamp rows
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        in_row = CallLog(
+            organization_id=1,
+            call_sid="in_hist_001",
+            caller_phone="+919876543210",
+            caller_name="Ravi",
+            call_type=CallType.INBOUND,
+            status="completed",
+            created_at=datetime(2026, 12, 7, 11, 29, 46),  # naive UTC -> 16:59:46 IST
+            updated_at=datetime(2026, 12, 7, 11, 43, 1),
+        )
+        out_row = CallLog(
+            organization_id=1,
+            call_sid="out_hist_002",
+            caller_phone="+919111111111",
+            caller_name="Outbound -> Priya",
+            call_type=CallType.OUTBOUND,
+            status="completed",
+            created_at=datetime(2026, 12, 6, 19, 40, 15, tzinfo=timezone.utc),  # next day in IST: 2026-12-07 01:10:15 IST
+            updated_at=datetime(2026, 12, 6, 19, 42, 0, tzinfo=timezone.utc),
+        )
+        missing_row = CallLog(
+            organization_id=1,
+            call_sid="missing_ts_003",
+            caller_phone="+919000000000",
+            caller_name="Missing TS",
+            call_type=CallType.INBOUND,
+            status="completed",
+        )
+        db.add_all([in_row, out_row, missing_row])
+        db.commit()
+        from sqlalchemy import text
+        db.execute(text("UPDATE call_logs SET created_at = NULL, updated_at = NULL WHERE call_sid = 'missing_ts_003'"))
+        db.commit()
+
+        svc = RecordingService(db)
+        data = svc.list_recordings(organization_id=1, period="annually", page=1, limit=20)
+        by_sid = {item["call_sid"]: item for item in data["results"]}
+
+        # Historical inbound & outbound rows reflect original DB timestamps in IST
+        assert by_sid["in_hist_001"]["call_date"] == "2026-12-07"
+        assert by_sid["in_hist_001"]["start_time"] == "16:59:46"
+        assert by_sid["in_hist_001"]["created_at"] == "2026-12-07T16:59:46+05:30"
+
+        assert by_sid["out_hist_002"]["call_date"] == "2026-12-07"
+        assert by_sid["out_hist_002"]["start_time"] == "01:10:15"
+        assert by_sid["out_hist_002"]["created_at"] == "2026-12-07T01:10:15+05:30"
+
+        # Newly completed call added dynamically shows its actual timestamp after refresh
+        new_call = CallLog(
+            organization_id=1,
+            call_sid="new_call_004",
+            caller_phone="+919222222222",
+            caller_name="New Caller",
+            call_type=CallType.OUTBOUND,
+            status="completed",
+            created_at=datetime(2026, 12, 7, 12, 35, 10),
+        )
+        db.add(new_call)
+        db.commit()
+
+        refreshed = svc.list_recordings(organization_id=1, period="all")
+        ref_by_sid = {item["call_sid"]: item for item in refreshed}
+        assert ref_by_sid["new_call_004"]["call_date"] == "2026-12-07"
+        assert ref_by_sid["new_call_004"]["start_time"] == "18:05:10"
+        assert ref_by_sid["missing_ts_003"]["created_at"] is None
+        assert ref_by_sid["missing_ts_003"]["started_at"] is None
+        assert ref_by_sid["missing_ts_003"]["call_date"] == ""
+        assert ref_by_sid["missing_ts_003"]["start_time"] == ""
+    finally:
+        db.close()

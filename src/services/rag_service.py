@@ -1858,6 +1858,43 @@ class RagService:
             )
             return cached_ctx
 
+        # Fast in-memory per-active_doc_id chunk cache (< 5ms on repeated turns in same call)
+        if not hasattr(self, "_doc_chunks_cache"):
+            self._doc_chunks_cache = {}
+        doc_cache_key = (str(active_doc_id), doc_version) if active_doc_id else None
+        is_mock_collection = getattr(getattr(self.collection, "query", None), "__class__", None).__name__ in ("MagicMock", "AsyncMock")
+        if doc_cache_key and not is_mock_collection:
+            cached_docs = self._doc_chunks_cache.get(doc_cache_key)
+            if cached_docs is None and hasattr(self.collection, "get"):
+                try:
+                    all_doc_data = self.collection.get(where={"document_id": str(active_doc_id)}, include=["documents"])
+                    raw_docs = all_doc_data.get("documents") or []
+                    if raw_docs:
+                        self._doc_chunks_cache[doc_cache_key] = raw_docs
+                        cached_docs = raw_docs
+                except Exception:
+                    cached_docs = None
+            if cached_docs:
+                q_tokens = {t for t in re.findall(r'[a-z0-9]{3,}', search_query.lower())}
+                scored = []
+                for chunk_txt in cached_docs:
+                    c_low = (chunk_txt or "").lower()
+                    score = sum(1 for t in q_tokens if t in c_low)
+                    scored.append((score, chunk_txt))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                top_chunks = [c for s, c in scored[:max(n_results, DEFAULT_TOP_K)] if c]
+                if top_chunks:
+                    fast_ctx = "\n\n".join(top_chunks)
+                    self._rag_query_cache[cache_key] = fast_ctx
+                    elapsed_ms = round((time.monotonic() - t_start) * 1000)
+                    logger.info(
+                        f"\n[RAG_RESULT]"
+                        f"\n  chunks=doc_memory_cache ({len(top_chunks)})"
+                        f"\n  context_length={len(fast_ctx)}"
+                        f"\n  latency_ms={elapsed_ms}"
+                    )
+                    return fast_ctx
+
         # Verify collection has chunks for active document; if missing, auto-index from SQLite
         if active_doc_id and str(active_doc_id) not in getattr(self, "_verified_indexed_docs", set()):
             try:

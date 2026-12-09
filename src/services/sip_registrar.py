@@ -363,15 +363,34 @@ try:
         # 1. Authoritative Outbound RTP Transmit Queue (FIFO, zero-drift, zero memory growth)
         class RTPTransmitQueue:
             """Thread-safe FIFO byte buffer for authoritative outbound RTP transmission."""
+            MAX_BACKLOG_BYTES = 160 * 1000  # 20s bounded safety cap (1000 x 20ms frames)
+
             def __init__(self):
                 import threading
                 self._lock = threading.Lock()
                 self._buffer = bytearray()
                 self.rebuilding = False
+                self._active_turn_id = None
+                self._owner_turn_id = None
+                self._draining = False
+                self.first_packet_sent_ts = None
+                self.last_packet_sent_ts = None
+                self.send_errors = 0
+                self.dropped_packet_count = 0
+                self.packets_sent = 0
+                self._last_interval_ms = 20.0
+                self.enqueue_timestamp = None
+                self.queue_clear_reason = ""
+
+            def set_active_turn(self, turn_id) -> None:
+                """Set the currently authorized conversation turn ID for outbound packets."""
+                with self._lock:
+                    self._active_turn_id = turn_id
 
             def write(self, *args, **kwargs) -> None:
                 """Support both write(data_bytes) and write(offset, data_bytes) signatures cleanly."""
                 data = kwargs.get("data", b"")
+                turn_id = kwargs.get("turn_id", None)
                 if not data:
                     if len(args) == 1:
                         if isinstance(args[0], (bytes, bytearray, memoryview)):
@@ -381,7 +400,33 @@ try:
                 if not data:
                     return
                 with self._lock:
+                    if turn_id is not None and self._active_turn_id is not None and turn_id != self._active_turn_id:
+                        return
                     self._buffer.extend(data)
+                    self.enqueue_timestamp = time.time()
+                    if len(self._buffer) > self.MAX_BACKLOG_BYTES:
+                        excess = len(self._buffer) - self.MAX_BACKLOG_BYTES
+                        del self._buffer[:excess]
+                        self.dropped_packet_count += max(1, excess // 160)
+                    if turn_id is not None:
+                        self._owner_turn_id = turn_id
+
+            def write_for_turn(self, data: bytes, turn_id) -> bool:
+                """Enqueue bytes only if turn_id still matches the active turn; rejects stale audio."""
+                if not data:
+                    return False
+                with self._lock:
+                    if self._active_turn_id is not None and turn_id is not None and turn_id != self._active_turn_id:
+                        return False
+                    self._buffer.extend(data)
+                    self.enqueue_timestamp = time.time()
+                    if len(self._buffer) > self.MAX_BACKLOG_BYTES:
+                        excess = len(self._buffer) - self.MAX_BACKLOG_BYTES
+                        del self._buffer[:excess]
+                        self.dropped_packet_count += max(1, excess // 160)
+                    if turn_id is not None:
+                        self._owner_turn_id = turn_id
+                    return True
 
             def read(self, length: int = 160) -> bytes:
                 """Pop a complete length-byte frame; retain partial (<length) tail until full frame accumulates."""
@@ -408,9 +453,31 @@ try:
                     self._buffer.clear()
                     return packet
 
-            def clear(self) -> None:
+            def clear_for_turn(self, expected_turn_id=None, reason: str = "") -> int:
+                """
+                Clear pending queued audio only if expected_turn_id matches current buffer owner
+                (or expected_turn_id is None). Prevents stale barge-in handlers from wiping newer audio.
+                """
                 with self._lock:
+                    if (
+                        expected_turn_id is not None
+                        and self._owner_turn_id is not None
+                        and self._owner_turn_id != expected_turn_id
+                    ):
+                        return 0
+                    cleared = len(self._buffer)
                     self._buffer.clear()
+                    self._owner_turn_id = None
+                    if reason:
+                        self.queue_clear_reason = reason
+                    return cleared
+
+            def clear(self) -> int:
+                with self._lock:
+                    cleared = len(self._buffer)
+                    self._buffer.clear()
+                    self._owner_turn_id = None
+                    return cleared
 
             @property
             def queue_depth_bytes(self) -> int:
@@ -421,6 +488,25 @@ try:
             def queue_depth_packets(self) -> int:
                 with self._lock:
                     return len(self._buffer) // 160
+
+            def get_telemetry(self) -> dict:
+                with self._lock:
+                    q_pkts = len(self._buffer) // 160
+                    return {
+                        "queue_depth_bytes": len(self._buffer),
+                        "queue_depth_packets": q_pkts,
+                        "queue_duration_ms": q_pkts * 20,
+                        "enqueue_timestamp": self.enqueue_timestamp,
+                        "transmit_timestamp": self.last_packet_sent_ts,
+                        "first_packet_sent_timestamp": self.first_packet_sent_ts,
+                        "last_packet_sent_timestamp": self.last_packet_sent_ts,
+                        "packet_sequence": self.packets_sent,
+                        "send_errors": self.send_errors,
+                        "dropped_packet_count": self.dropped_packet_count,
+                        "packets_sent": self.packets_sent,
+                        "actual_packet_interval_ms": round(self._last_interval_ms, 2),
+                        "queue_clear_reason": self.queue_clear_reason,
+                    }
 
         # Patch RTPClient.__init__ to equip each call with the authoritative FIFO transmit queue
         _orig_rtp_init = pyVoIP.RTP.RTPClient.__init__
@@ -484,6 +570,7 @@ try:
             # non-blocking EAGAIN/EWOULDBLOCK on sendto is handled cleanly by the select.select retry below.
 
             while self.NSD:
+                is_silence_frame = (self.pmout.queue_depth_bytes < 160)
                 payload = self.pmout.read(160)  # Read 160 PCMU bytes (20ms)
                 payload = self.encode_packet(payload)  # outputs 160 bytes PCMU
                 
@@ -506,6 +593,18 @@ try:
                 try:
                     self.sout.sendto(bytes(packet), (self.outIP, self.outPort))
                     pkt_count += 1
+                    if not is_silence_frame and hasattr(self.pmout, "packets_sent"):
+                        now_tx = time.perf_counter()
+                        if self.pmout.first_packet_sent_ts is None:
+                            self.pmout.first_packet_sent_ts = now_tx
+                            logger.info(
+                                f"[FIRST_RTP_PACKET_SENT] dest={self.outIP}:{self.outPort} "
+                                f"seq={self.outSequence} ts={now_tx:.4f}"
+                            )
+                        if self.pmout.last_packet_sent_ts is not None:
+                            self.pmout._last_interval_ms = (now_tx - self.pmout.last_packet_sent_ts) * 1000.0
+                        self.pmout.last_packet_sent_ts = now_tx
+                        self.pmout.packets_sent += 1
                     if pkt_count % 100 == 1:
                         q_depth = getattr(self.pmout, "queue_depth_packets", 0)
                         logger.info(
@@ -524,6 +623,8 @@ try:
                         except Exception:
                             pass
                     else:
+                        if hasattr(self.pmout, "send_errors"):
+                            self.pmout.send_errors += 1
                         logger.warning(f"[RTP_TX] sendto error: {err}")
                 
                 self.outSequence = (self.outSequence + 1) & 0xFFFF
@@ -533,8 +634,8 @@ try:
                 sleep_time = next_time - time.perf_counter()
                 if sleep_time > 0:
                     time.sleep(sleep_time)
-                elif sleep_time < -0.100:
-                    # Reset clock only if lag exceeds 100ms (5 frames) to avoid cumulative clock drift
+                elif sleep_time < -0.040:
+                    # Reset clock when lag exceeds 40ms (2 frames) so packets do not burst-drain after OS sleep jitter
                     next_time = time.perf_counter()
         
         pyVoIP.RTP.RTPClient.trans = _patched_trans

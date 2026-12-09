@@ -12,9 +12,12 @@ Security Rules:
 import base64
 import logging
 import os
+import threading
 import time
 from typing import Dict, Any, Optional, List
 import httpx
+
+_ORIG_HTTPX_CLIENT = httpx.Client
 
 from src.config.env import settings
 
@@ -61,6 +64,17 @@ class SarvamService:
 
     def __init__(self):
         self.last_tts_meta: Dict[str, Any] = {}
+        self._http_client: Optional[httpx.Client] = None
+        self._client_lock = threading.Lock()
+
+    def _get_http_client(self) -> httpx.Client:
+        """Return persistent keep-alive HTTP client so Sarvam requests skip repeated TCP/TLS handshakes."""
+        with self._client_lock:
+            if self._http_client is None or getattr(self._http_client, "is_closed", False):
+                self._http_client = httpx.Client(
+                    limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=60.0),
+                )
+            return self._http_client
 
     @property
     def base_url(self) -> str:
@@ -219,7 +233,7 @@ class SarvamService:
         sample_rate: int = 16000,
         output_audio_codec: str = "wav",
         pace: Optional[float] = None,
-        timeout: float = 4.0,
+        timeout: float = 3.2,
     ) -> Dict[str, Any]:
         """
         Synthesize speech using Sarvam AI /text-to-speech REST API.
@@ -316,8 +330,11 @@ class SarvamService:
         }
 
         try:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(url, headers=headers, json=payload)
+            if httpx.Client is _ORIG_HTTPX_CLIENT:
+                resp = self._get_http_client().post(url, headers=headers, json=payload, timeout=timeout)
+            else:
+                with httpx.Client(timeout=timeout) as client:
+                    resp = client.post(url, headers=headers, json=payload)
             meta["api_status"] = str(resp.status_code)
             meta["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 

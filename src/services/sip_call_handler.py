@@ -83,6 +83,7 @@ def _is_genuine_closing_phrase(text: str) -> bool:
     """Check if utterance contextually represents a genuine conversation closing."""
     if not text:
         return False
+
     txt_lower = text.lower().strip()
     has_closing_phrase = any(phrase in txt_lower for phrase in _GENUINE_CLOSING_PHRASES) or (
         ("thank you" in txt_lower or "thanks" in txt_lower) and any(
@@ -100,6 +101,7 @@ def _is_noisy_unclear_turn(transcription: str, stt_conf: float, booking_session:
     """
     if stt_conf >= 0.68:
         return False
+
     txt = (transcription or "").strip()
     if not txt:
         return True
@@ -108,9 +110,11 @@ def _is_noisy_unclear_turn(transcription: str, stt_conf: float, booking_session:
     if len(words) > 4:
         return False
 
+
     # Preserve emails, numbers, dates/times, clear greetings, affirmations, or business keywords
     if "@" in txt or len(re.sub(r'\D', '', txt)) >= 4:
         return False
+
     clear_tokens = {
         "yes", "yeah", "yep", "no", "nope", "ok", "okay", "sure", "hello", "hi", "hey",
         "bye", "goodbye", "thanks", "thank", "skip", "cancel", "confirm", "correct",
@@ -125,11 +129,13 @@ def _is_noisy_unclear_turn(transcription: str, stt_conf: float, booking_session:
     if stripped_words & clear_tokens:
         return False
 
+
     # If explicitly waiting for patient_name and input is a valid name (not just 1-char noise), keep it
     if booking_session and getattr(booking_session, "last_asked_field", None) == "patient_name":
         cand_name = booking_state_service.clean_person_name(txt)
         if cand_name and booking_state_service.is_valid_person_name(cand_name) and len(cand_name) >= 3:
             return False
+
 
     return True
 
@@ -140,7 +146,7 @@ _TTS_ABBREV_ENDINGS = (
 )
 
 
-def _split_tts_chunks(text: str, max_chars: int = 180) -> list:
+def _split_tts_chunks(text: str, max_chars: int = 140) -> list:
     """
     Split a spoken response into short sentence/clause chunks so first-audio TTS
     starts playing quickly instead of blocking on encoding an entire long block.
@@ -250,6 +256,21 @@ def convert_tts_to_pcmu_and_pcm16(audio_bytes: bytes, tts_provider: str = "murf"
     """
     if not audio_bytes:
         return b"", b""
+    # Fast-path: native 8kHz G.711 u-law audio from Murf /v1/speech/stream (bypass MP3 decode & 24kHz->8kHz resampling)
+    if tts_provider == "murf" and len(audio_bytes) >= 16:
+        # Check for WAV/RIFF container with u-law format tag (0x0007)
+        if audio_bytes.startswith(b"RIFF") and len(audio_bytes) >= 44 and audio_bytes[20:22] == b"\x07\x00":
+            raw_ulaw = audio_bytes[44:]
+            return raw_ulaw, audioop.ulaw2lin(raw_ulaw, 2)
+        is_container = (
+            audio_bytes.startswith(b"ID3")
+            or audio_bytes.startswith(b"RIFF")
+            or audio_bytes.startswith(b"OggS")
+            or audio_bytes.startswith(b"fLaC")
+            or (audio_bytes[0] == 0xFF and audio_bytes[1] in (0xFB, 0xF3, 0xF2, 0xFA))
+        )
+        if not is_container:
+            return audio_bytes, audioop.ulaw2lin(audio_bytes, 2)
     try:
         import wave
         buf = io.BytesIO(audio_bytes)
@@ -726,6 +747,18 @@ class SipCallSession:
             f"business_type={self.business_type or 'GENERAL'} "
             f"booking_type={self.booking_type or 'GENERAL'}"
         )
+        logger.info(
+            f"[ACTIVE_SCRIPT_LOADED] call_id={self.call_sid} organization_id={self.organization_id} "
+            f"script_id={self.active_script_id or 'none'} document_id={self.active_knowledge_id or 'none'}"
+        )
+        logger.info(
+            f"[ACTIVE_SCRIPT_VERSION] call_id={self.call_sid} organization_id={self.organization_id} "
+            f"script_id={self.active_script_id or 'none'} script_version={self.script_version}"
+        )
+        logger.info(
+            f"[ACTIVE_KB_LOADED] call_id={self.call_sid} organization_id={self.organization_id} "
+            f"script_id={self.active_script_id or 'none'} document_id={self.active_knowledge_id or 'none'}"
+        )
         # Receives PCMU u8 bytes to send via pyVoIP write_audio
         self.audio_send_callback  = audio_send_callback
         # Clears RTP TX buffer on barge-in
@@ -757,12 +790,35 @@ class SipCallSession:
         self._utterance_counter    = 100
         self._last_transcript      = ""
         self._last_transcript_time = 0.0
-        self._processed_utt_ids: deque = deque(maxlen=20)
+        self._processed_utt_ids: deque = deque(maxlen=50)
+        self._utt_states: Dict[tuple, str] = {}
+        self._ai_triggered_utt_ids: Dict[tuple, int] = {}
+        self._emitted_final_utts: set = set()
+        self._held_stt_fragment: Optional[Dict[str, Any]] = None
+        self._held_stt_task: Optional[asyncio.Task] = None
+        self._consecutive_final_buffer: Optional[Dict[str, Any]] = None
+        self._last_accepted_final_norm: str = ""
+        self._last_accepted_final_time: float = 0.0
+        self._last_accepted_utt_id: Optional[str] = None
+        self._synthesized_turn_chunks: Dict[tuple, bytes] = {}
         self._pipeline_lock = asyncio.Lock()
         self._active_stream_abort = None
         self._current_active_utt_id = None
         self._last_tts_ready = 0.0
         self._call_ending_scheduled = False
+        self._turn_counter: int = 0
+        self._active_turn_id: int = 0
+        self._interrupted_turn_ids: set = set()
+        self._turn_state_lock = threading.Lock()
+        self._turn_states: Dict[int, str] = {}
+        self._active_turn_task: Optional[asyncio.Task] = None
+        self._active_stt_task: Optional[asyncio.Task] = None
+        self._greeting_task: Optional[asyncio.Task] = None
+        self._turn_tasks: set = set()
+        self._use_async_turn_dispatch: bool = False
+        self._last_barge_in_detection_ms: int = 0
+        self._last_old_turn_cancel_ms: int = 0
+        self._fallback_stopping: bool = False
 
         # ── Deepgram Real-Time Streaming STT Session ───────────────
         self.deepgram_session = DeepgramStreamingSession(
@@ -848,6 +904,7 @@ class SipCallSession:
     # ── Lifecycle ─────────────────────────────────────────────────
 
     async def start(self):
+        self._use_async_turn_dispatch = True
         self.two_way_recorder.start()
         await self._create_call_log()
         try:
@@ -959,6 +1016,16 @@ class SipCallSession:
                 self._active_stream_abort.set()
             except Exception:
                 pass
+        for t_attr in ("_active_turn_task", "_active_stt_task", "_greeting_task"):
+            t_obj = getattr(self, t_attr, None)
+            if t_obj and not t_obj.done():
+                t_obj.cancel()
+            setattr(self, t_attr, None)
+        for t_obj in list(getattr(self, "_turn_tasks", ())):
+            if t_obj and not t_obj.done():
+                t_obj.cancel()
+        if hasattr(self, "_turn_tasks"):
+            self._turn_tasks.clear()
 
         if hasattr(self, "deepgram_session") and self.deepgram_session:
             try:
@@ -984,9 +1051,34 @@ class SipCallSession:
             except Exception:
                 break
 
+        held_task = getattr(self, "_held_stt_task", None)
+        if held_task and not held_task.done():
+            held_task.cancel()
+        self._held_stt_task = None
+        if getattr(self, "_held_stt_fragment", None) is not None:
+            held_info = self._held_stt_fragment
+            hold_ms = round((time.monotonic() - held_info.get("time", time.monotonic())) * 1000)
+            logger.info(
+                f"[STT_PENDING_TURN_CLEANUP] call_id={self.call_sid} "
+                f"utterance_id={held_info.get('utt_id')} hold_duration_ms={hold_ms} "
+                f"release_reason=call_ended ai_trigger_count=0"
+            )
+        self._utt_states.clear()
+        self._ai_triggered_utt_ids.clear()
+        self._emitted_final_utts.clear()
+        self._processed_utt_ids.clear()
+        self._held_stt_fragment = None
+        self._consecutive_final_buffer = None
+        self._synthesized_turn_chunks.clear()
+
         try:
             unregister_call(self.call_sid)
             booking_state_service.remove_session(self.session_id)
+            try:
+                from src.services.context_service import context_service
+                context_service.clear_context(self.call_sid, session_id=self.session_id, organization_id=self.organization_id)
+            except Exception:
+                pass
             await self._emit_status("idle")
             from src.sockets.socket_manager import sio
             end_payload = {
@@ -1021,6 +1113,7 @@ class SipCallSession:
         if not text or not text.strip():
             return False
 
+
         now = time.monotonic()
         in_playback = self._ai_speaking or (now < getattr(self, "_ai_speaking_until", 0.0))
         time_since_ai = now - getattr(self, "_last_ai_speak_end_time", 0.0)
@@ -1028,9 +1121,11 @@ class SipCallSession:
         if not in_playback and time_since_ai > 0.45:
             return False
 
+
         clean_t = "".join(c.lower() for c in text if c.isalnum() or c.isspace()).strip()
         if not clean_t:
             return False
+
 
         words_t = clean_t.split()
 
@@ -1051,6 +1146,7 @@ class SipCallSession:
             or bool(re.search(r'\b\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b', clean_t))
         ):
             return False
+
 
         # Check against recent AI utterances
         now = time.monotonic()
@@ -1082,6 +1178,347 @@ class SipCallSession:
                     return True
 
         return False
+
+
+    # ── Conversation Turn & Barge-in Helpers ──────────────────────
+
+    def _utt_state_key(self, utt_id: str) -> tuple:
+        return (str(self.call_sid), str(self.session_id), str(utt_id or "utt_unknown"))
+
+    def _get_utt_state(self, utt_id: str) -> Optional[str]:
+        return self._utt_states.get(self._utt_state_key(utt_id))
+
+    def _set_utt_state(self, utt_id: str, state: str) -> None:
+        key = self._utt_state_key(utt_id)
+        self._utt_states[key] = state
+        if len(self._utt_states) > 300:
+            for k in list(self._utt_states.keys())[:50]:
+                if self._utt_states.get(k) == "PROCESSED":
+                    self._utt_states.pop(k, None)
+                    self._ai_triggered_utt_ids.pop(k, None)
+                    self._emitted_final_utts.discard(k)
+
+    def _claim_ai_trigger(self, utt_id: str) -> bool:
+        """Atomically claim single AI trigger per (call_id, session_id, utt_id); returns False if already triggered."""
+        key = self._utt_state_key(utt_id)
+        count = self._ai_triggered_utt_ids.get(key, 0) + 1
+        self._ai_triggered_utt_ids[key] = count
+        if count > 1:
+            logger.info(
+                f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=ai_trigger_already_claimed_count_{count}"
+            )
+            return False
+        logger.info(
+            f"[STT_AI_TRIGGER] call_id={self.call_sid} utterance_id={utt_id} "
+            f"trigger_source=FINAL generation_count=1"
+        )
+        return True
+
+    def _record_context_ai_turn(self, customer_text: str, ai_response: str, intent_name: str = "", turn_id: Optional[Any] = None) -> None:
+        """Persist both customer utterance and AI reply into ConversationContext without overwriting active state."""
+        try:
+            from src.services.context_service import context_service
+            context_service.process_user_turn(
+                call_id=self.call_sid,
+                text=customer_text or "",
+                intent=intent_name or None,
+                organization_id=self.organization_id or 1,
+                session=getattr(self, "booking_session", None),
+                history=self.session_history,
+                language=getattr(self, "preferred_response_language", "en"),
+            )
+            context_service.process_ai_turn(
+                call_id=self.call_sid,
+                response_text=ai_response or "",
+                session=getattr(self, "booking_session", None),
+                turn_id=turn_id,
+                customer_transcript=customer_text,
+                intent=intent_name or None,
+                organization_id=self.organization_id or 1,
+            )
+        except Exception as _ctx_rec_err:
+            logger.warning(f"[CONTEXT_RECORD_ERR] call_id={self.call_sid}: {_ctx_rec_err}")
+
+    # Explicit atomic turn lifecycle states:
+    # CREATED -> GENERATING -> TTS_STREAMING -> RTP_QUEUED -> PLAYING -> COMPLETED (or INTERRUPTED)
+    _TURN_TERMINAL_STATES = ("COMPLETED", "INTERRUPTED")
+
+    def _get_turn_state(self, turn_id: Optional[int]) -> str:
+        if not turn_id:
+            return ""
+        lock = getattr(self, "_turn_state_lock", None)
+        states = getattr(self, "_turn_states", None)
+        if states is None:
+            return ""
+        if lock is not None:
+            with lock:
+                return states.get(turn_id, "")
+        return states.get(turn_id, "")
+
+    def _set_turn_state(self, turn_id: Optional[int], new_state: str, reason: str = "") -> bool:
+        """Atomically transition turn_id to new_state. Terminal states (COMPLETED/INTERRUPTED) cannot be overwritten."""
+        if not turn_id or turn_id <= 0:
+            return False
+        if not hasattr(self, "_turn_states"):
+            self._turn_states = {}
+        if not hasattr(self, "_turn_state_lock"):
+            self._turn_state_lock = threading.Lock()
+        with self._turn_state_lock:
+            curr = self._turn_states.get(turn_id, "")
+            if curr in self._TURN_TERMINAL_STATES:
+                return False
+            if curr == new_state:
+                return True
+            self._turn_states[turn_id] = new_state
+            if new_state == "INTERRUPTED":
+                self._interrupted_turn_ids.add(turn_id)
+        _state_map = {
+            "CREATED": "CUSTOMER_SPEECH",
+            "GENERATING": "AI_GENERATING",
+            "TTS_STREAMING": "TTS_STREAMING",
+            "RTP_QUEUED": "RTP_QUEUED",
+            "PLAYING": "PLAYING",
+            "COMPLETED": "COMPLETED",
+            "INTERRUPTED": "INTERRUPTED",
+        }
+        logger.info(
+            f"[CALL_STATE_TRANSITION] call_id={self.call_sid} turn_id={turn_id} "
+            f"state={_state_map.get(new_state, new_state)} reason={reason or 'state_update'}"
+        )
+        logger.info(
+            f"[TURN_STATE] call_id={self.call_sid} turn_id={turn_id} "
+            f"prev={curr or 'NONE'} next={new_state}"
+            + (f" reason={reason}" if reason else "")
+        )
+        return True
+
+    def _is_turn_actively_running_or_playing(self, turn_id: Optional[int]) -> bool:
+        """Return True only if turn_id is non-terminal and actually generating, queued, or playing audio."""
+        if not turn_id or turn_id <= 0:
+            return False
+        state = self._get_turn_state(turn_id)
+        if state in self._TURN_TERMINAL_STATES:
+            return False
+        pycall = getattr(self, "pyvoip_call", None)
+        q_bytes = 0
+        if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
+            pmout = getattr(pycall.RTPClients[0], "pmout", None)
+            if pmout is not None:
+                q_bytes = getattr(pmout, "queue_depth_bytes", 0) or 0
+        if q_bytes >= 160:
+            return True
+        if self._ai_speaking or (time.monotonic() < getattr(self, "_ai_speaking_until", 0.0)):
+            return True
+        if state in ("CREATED", "GENERATING", "TTS_STREAMING", "RTP_QUEUED", "PLAYING"):
+            return True
+        active_task = getattr(self, "_active_turn_task", None)
+        greeting_task = getattr(self, "_greeting_task", None)
+        return bool((active_task and not active_task.done()) or (greeting_task and not greeting_task.done()))
+
+    def _is_turn_stale(self, turn_id: Optional[int] = None) -> bool:
+        """Return True if call ended or this turn has been superseded/interrupted by a newer customer turn."""
+        if self.ended:
+            return True
+        if turn_id is not None and turn_id > 0:
+            active_id = getattr(self, "_active_turn_id", 0)
+            if active_id > 0 and turn_id != active_id:
+                return True
+            if turn_id in getattr(self, "_interrupted_turn_ids", ()):
+                return True
+        return False
+
+    def _set_rtp_active_turn(self, turn_id: Optional[int]) -> None:
+        """Inform RTPTransmitQueue which turn_id currently owns outbound packet writes."""
+        try:
+            pycall = getattr(self, "pyvoip_call", None)
+            if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
+                for client in pycall.RTPClients:
+                    pmout = getattr(client, "pmout", None)
+                    if pmout is not None and hasattr(pmout, "set_active_turn"):
+                        pmout.set_active_turn(turn_id)
+        except Exception as exc:
+            logger.debug(f"[RTP_TURN_OWNER_ERR] call_id={self.call_sid}: {exc}")
+
+    def _clear_rtp_queue_for_turn(self, expected_turn_id: Optional[int] = None, reason: str = "") -> int:
+        """
+        Safely clear pending outbound RTP audio belonging to an interrupted turn.
+        Uses clear_for_turn(expected_turn_id) when available so newer turn packets are never deleted.
+        """
+        cleared_bytes = 0
+        try:
+            used_owner_clear = False
+            pycall = getattr(self, "pyvoip_call", None)
+            if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
+                for client in pycall.RTPClients:
+                    pmout = getattr(client, "pmout", None)
+                    if pmout is not None and hasattr(pmout, "clear_for_turn"):
+                        try:
+                            cleared_bytes += int(pmout.clear_for_turn(expected_turn_id, reason=reason) or 0)
+                        except TypeError:
+                            cleared_bytes += int(pmout.clear_for_turn(expected_turn_id) or 0)
+                        used_owner_clear = True
+            if not used_owner_clear and self.audio_clear_callback:
+                self.audio_clear_callback()
+            logger.info(
+                f"[RTP_QUEUE_CLEARED] call_id={self.call_sid} expected_turn_id={expected_turn_id} "
+                f"active_turn_id={getattr(self, '_active_turn_id', 0)} cleared_bytes={cleared_bytes} reason={reason or 'barge_in'}"
+            )
+        except Exception as exc:
+            logger.warning(f"[RTP_QUEUE_CLEAR_ERR] call_id={self.call_sid}: {exc}")
+        return cleared_bytes
+
+    @staticmethod
+    def _safe_current_task() -> Optional[asyncio.Task]:
+        try:
+            return asyncio.current_task()
+        except RuntimeError:
+            return None
+
+    def _trigger_barge_in(
+        self,
+        reason: str,
+        new_turn_id: Optional[int] = None,
+        utt_id: str = "",
+        transcript_preview: str = "",
+        interrupted_turn_id: Optional[int] = None,
+    ) -> None:
+        """Stop current AI playback/synthesis safely when genuine customer speech interrupts it."""
+        prev_turn_id = interrupted_turn_id if interrupted_turn_id is not None else getattr(self, "_active_turn_id", 0)
+        interrupted_id = prev_turn_id if (prev_turn_id and prev_turn_id != new_turn_id) else None
+        prev_state = self._get_turn_state(interrupted_id) if interrupted_id else ""
+        pycall_q = getattr(self, "pyvoip_call", None)
+        q_bytes = 0
+        if pycall_q and hasattr(pycall_q, "RTPClients") and pycall_q.RTPClients:
+            pmout_q = getattr(pycall_q.RTPClients[0], "pmout", None)
+            if pmout_q is not None:
+                q_bytes = getattr(pmout_q, "queue_depth_bytes", 0) or 0
+        was_speaking = bool(self._ai_speaking or (time.monotonic() < getattr(self, "_ai_speaking_until", 0.0)) or q_bytes >= 160)
+
+        if interrupted_id is not None and prev_state in self._TURN_TERMINAL_STATES and not was_speaking:
+            logger.debug(
+                f"[BARGE_IN_SKIPPED] call_id={self.call_sid} interrupted_turn_id={interrupted_id} "
+                f"state={prev_state} reason=already_terminal"
+            )
+            return
+
+        if interrupted_id is not None:
+            self._set_turn_state(interrupted_id, "INTERRUPTED", reason=reason)
+            self._interrupted_turn_ids.add(interrupted_id)
+
+        self._ai_speaking = False
+        self._ai_speaking_until = 0.0
+        self._barge_in_event.set()
+        self._last_barge_in_detection_ms = 1
+        t_barge_start = time.monotonic()
+
+        if getattr(self, "_active_stream_abort", None):
+            try:
+                self._active_stream_abort.set()
+            except Exception:
+                pass
+
+        if hasattr(self, "two_way_recorder") and self.two_way_recorder:
+            try:
+                self.two_way_recorder.on_barge_in()
+            except Exception:
+                pass
+
+        clear_tid = interrupted_id
+        if clear_tid is None and q_bytes >= 160 and pycall_q and hasattr(pycall_q, "RTPClients") and pycall_q.RTPClients:
+            pmout_q2 = getattr(pycall_q.RTPClients[0], "pmout", None)
+            if pmout_q2 is not None:
+                clear_tid = getattr(pmout_q2, "_owner_turn_id", None)
+        cleared_bytes = self._clear_rtp_queue_for_turn(expected_turn_id=clear_tid, reason=reason)
+        self._last_barge_in_detection_ms = max(1, round((time.monotonic() - t_barge_start) * 1000))
+        logger.info(
+            f"[BARGE_IN_TRIGGERED] call_id={self.call_sid} reason={reason} "
+            f"interrupted_turn_id={interrupted_id} new_turn_id={new_turn_id} "
+            f"utt_id={utt_id} was_speaking={was_speaking} cleared_bytes={cleared_bytes} "
+            f"text='{transcript_preview[:50]}'"
+        )
+        logger.info(
+            f"[RESPONSE_INTERRUPTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={interrupted_id} timestamp={time.time():.4f} reason={reason}"
+        )
+        if interrupted_id is not None or was_speaking:
+            logger.info(
+                f"[TTS_CANCELLED] call_id={self.call_sid} interrupted_turn_id={interrupted_id} "
+                f"reason={reason}"
+            )
+
+    def _allocate_authoritative_turn_ids(self, metrics: Optional[Dict[str, Any]] = None) -> tuple[int, str]:
+        """Allocate one authoritative turn_id and response_id per customer utterance."""
+        if metrics is None:
+            metrics = {}
+        if metrics.get("_authoritative_turn_id") and metrics.get("response_id"):
+            return int(metrics["_authoritative_turn_id"]), str(metrics["response_id"])
+        prev_tid = getattr(self, "_active_turn_id", 0)
+        self._turn_counter += 1
+        turn_id = self._turn_counter
+        self._active_turn_id = turn_id
+        response_id = metrics.get("response_id") or f"resp_{uuid.uuid4().hex[:8]}"
+        self._current_response_id = response_id
+        metrics["_prev_active_turn_id"] = prev_tid
+        metrics["_authoritative_turn_id"] = turn_id
+        metrics["turn_id"] = turn_id
+        metrics["response_id"] = response_id
+        return turn_id, response_id
+
+    async def _begin_turn_preemption(self, transcription: str, metrics: Dict[str, Any], reason: str = "new_customer_turn") -> int:
+        """Assign an authoritative turn_id, bind RTP ownership, and cancel stale in-flight tasks."""
+        if metrics.get("_authoritative_turn_id"):
+            turn_id = int(metrics["_authoritative_turn_id"])
+            prev_turn_id = int(metrics.get("_prev_active_turn_id", 0) or 0)
+            self._active_turn_id = turn_id
+        else:
+            self._turn_counter += 1
+            turn_id = self._turn_counter
+            prev_turn_id = getattr(self, "_active_turn_id", 0)
+            self._active_turn_id = turn_id
+        metrics["turn_id"] = turn_id
+        if not metrics.get("response_id"):
+            metrics["response_id"] = f"resp_{uuid.uuid4().hex[:8]}"
+        self._current_response_id = metrics["response_id"]
+        utt_id = metrics.get("utt_id", getattr(self, "_last_utt_id", "utt_?"))
+        self._set_turn_state(turn_id, "CREATED", reason=reason)
+
+        self._set_rtp_active_turn(turn_id)
+        if prev_turn_id > 0 and prev_turn_id != turn_id:
+            self._clear_rtp_queue_for_turn(expected_turn_id=prev_turn_id, reason="new_turn_preemption")
+        prev_is_active = self._is_turn_actively_running_or_playing(prev_turn_id) if prev_turn_id > 0 else bool(
+            self._ai_speaking or (time.monotonic() < getattr(self, "_ai_speaking_until", 0.0))
+        )
+        if prev_is_active:
+            self._trigger_barge_in(
+                reason=reason,
+                new_turn_id=turn_id,
+                utt_id=utt_id,
+                transcript_preview=transcription,
+                interrupted_turn_id=prev_turn_id if prev_turn_id > 0 else None,
+            )
+
+        curr_task = self._safe_current_task()
+        t_cancel_start = time.monotonic()
+        if prev_is_active:
+            for t_attr in ("_greeting_task", "_active_turn_task"):
+                prev_task = getattr(self, t_attr, None)
+                if prev_task and not prev_task.done() and prev_task is not curr_task:
+                    logger.info(
+                        f"[TURN_TASK_CANCEL] call_id={self.call_sid} cancelling={t_attr} "
+                        f"interrupted_turn_id={prev_turn_id} new_turn_id={turn_id}"
+                    )
+                    prev_task.cancel()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(prev_task), timeout=0.05)
+                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        pass
+            self._last_old_turn_cancel_ms = max(0, round((time.monotonic() - t_cancel_start) * 1000))
+        else:
+            self._last_old_turn_cancel_ms = 0
+        metrics["old_turn_cancel_ms"] = self._last_old_turn_cancel_ms
+        metrics["barge_in_detection_ms"] = getattr(self, "_last_barge_in_detection_ms", 0) if prev_is_active else 0
+        return turn_id
 
     # ── Audio Input (called from RTP thread, non-blocking) ────────
 
@@ -1170,20 +1607,33 @@ class SipCallSession:
             while not self.ended:
                 dg = getattr(self, "deepgram_session", None)
                 if not fallback_tasks and (dg is None or not getattr(dg, "_connected", False)):
-                    logger.warning(f"[STT_FALLBACK_ACTIVE] call_id={self.call_sid} Deepgram disconnected — activating local VAD/STT fallback loop")
+                    self._fallback_stopping = False
+                    if dg is not None:
+                        dg._fallback_active = True
+                    logger.warning(f"[STT_FALLBACK_ACTIVE] call_id={self.call_sid} provider=fallback_local Deepgram disconnected — activating local VAD/STT fallback loop")
+                    logger.info(f"[STT_CONNECTION_STATUS] call_id={self.call_sid} connected=False provider=fallback_local")
                     fallback_tasks = [
                         asyncio.create_task(self._audio_drain_loop(), name=f"fallback_vad_{self.call_sid}"),
                         asyncio.create_task(self._ai_processing_loop(), name=f"fallback_stt_{self.call_sid}"),
                     ]
                 elif fallback_tasks and dg is not None and getattr(dg, "_connected", False):
-                    for t in fallback_tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*fallback_tasks, return_exceptions=True)
+                    # Signal VAD drain to flush any buffered customer utterance before tearing down fallback STT
+                    self._fallback_stopping = True
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*fallback_tasks, return_exceptions=True), timeout=0.6)
+                    except asyncio.TimeoutError:
+                        for t in fallback_tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*fallback_tasks, return_exceptions=True)
                     fallback_tasks = []
-                    logger.info(f"[STT_FALLBACK_CLEARED] call_id={self.call_sid} Deepgram reconnected — resumed streaming STT")
+                    self._fallback_stopping = False
+                    dg._fallback_active = False
+                    logger.info(f"[STT_FALLBACK_CLEARED] call_id={self.call_sid} provider=deepgram Deepgram reconnected — resumed streaming STT")
+                    logger.info(f"[STT_CONNECTION_STATUS] call_id={self.call_sid} connected=True provider=deepgram")
                 await asyncio.sleep(0.1)
         finally:
+            self._fallback_stopping = True
             for t in fallback_tasks:
                 if not t.done():
                     t.cancel()
@@ -1198,6 +1648,14 @@ class SipCallSession:
             return
         text = clean_transcript_text(transcript)
         if not text:
+            return
+
+        curr_state = self._get_utt_state(utt_id)
+        if curr_state in ("FINAL_RECEIVED", "PROCESSING", "PROCESSED"):
+            logger.info(
+                f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=utterance_state_{curr_state}"
+            )
             return
 
         self._last_customer_partial = text
@@ -1220,37 +1678,47 @@ class SipCallSession:
 
         in_ai_speaking = self._ai_speaking or (now < getattr(self, "_ai_speaking_until", 0.0))
         if in_ai_speaking:
-            # Check for genuine customer interruption vs transient noise / isolated reflex greeting
+            # Distinguish genuine customer interruption vs transient filler noise / isolated reflex greeting
+            _filler_tokens = {"uh", "um", "hmm", "hm", "ah", "oh", "mmm", "mm", "er"}
             words = text.split()
-            word_count = len(words)
-            clean_first = words[0].lower().strip(".,!?") if words else ""
+            clean_words = [w.lower().strip(".,!?") for w in words if w.strip(".,!?")]
+            meaningful_words = [w for w in clean_words if w and w not in _filler_tokens]
+            word_count = len(meaningful_words)
+            clean_first = meaningful_words[0] if meaningful_words else ""
 
-            # Isolated reflex words like "hello", "hi", "uh", "um", "yeah" during opening playback are not barge-in interruptions
-            is_reflex_word = word_count <= 2 and clean_first in ("hello", "hi", "hey", "uh", "um", "yeah", "yes", "okay", "ok")
+            # Isolated reflex words ("hello", "hi", "hey", "yes", "yeah", "okay") during opening greeting do not cut off greeting prematurely
+            is_greeting_active = len(self.session_history) <= 1 and (getattr(self, "_active_turn_id", 0) <= 1)
+            is_reflex_word = (
+                word_count == 0
+                or (is_greeting_active and word_count <= 1 and clean_first in ("hello", "hi", "hey", "yeah", "yes", "okay", "ok"))
+            )
 
-            # Interrupt AI playback only on substantive interruption (>=3 words OR duration >= 0.8s OR explicit interrupt phrase)
-            has_explicit_interrupt = any(kw in text.lower() for kw in ("stop", "wait", "hold on", "listen", "no no", "excuse me", "hang on"))
-            is_genuine_interruption = (not is_reflex_word) and (word_count >= 3 or dur_val >= 0.8 or has_explicit_interrupt)
+            has_explicit_interrupt = any(
+                kw in text.lower()
+                for kw in ("stop", "wait", "hold on", "listen", "no no", "excuse me", "hang on", "தமிழ்", "ஒரு நிமிஷம்", "நிறுத்து")
+            )
+            is_genuine_interruption = (not is_reflex_word) and (word_count >= 2 or dur_val >= 0.45 or has_explicit_interrupt)
 
             if is_genuine_interruption:
-                logger.info(f"[BARGE_IN_PARTIAL] Genuine customer interruption during AI speech: '{text}' (words={word_count}, dur={dur_val:.2f}s) utt_id={utt_id}")
-                self._ai_speaking = False
-                self._ai_speaking_until = 0.0
-                self._barge_in_event.set()
-                if hasattr(self, "two_way_recorder") and self.two_way_recorder:
-                    try:
-                        self.two_way_recorder.on_barge_in()
-                    except Exception:
-                        pass
-                if self.audio_clear_callback:
-                    try:
-                        self.audio_clear_callback()
-                    except Exception:
-                        pass
+                logger.info(
+                    f"[BARGE_IN_PARTIAL] Customer speech detected during AI playback: '{text}' "
+                    f"(words={word_count}, dur={dur_val:.2f}s) utt_id={utt_id}"
+                )
+                self._trigger_barge_in(
+                    reason="customer_partial_speech",
+                    new_turn_id=None,
+                    utt_id=utt_id,
+                    transcript_preview=text,
+                )
             else:
                 logger.debug(f"[BARGE_IN_HELD] Non-interrupting partial held during AI playback: '{text}' utt_id={utt_id}")
 
         partial_lang = language_service.detect_language(text, stt_lang=detected_lang) or self.current_lang
+        self._set_utt_state(utt_id, "RECEIVING_PARTIAL")
+        logger.info(
+            f"[STT_PARTIAL_UPDATED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"partial_length={len(text)} provisional_message_updated=True"
+        )
         await self._emit_transcript_typed("CUSTOMER_PARTIAL", utt_id, text, {
             "audio_duration_s": duration_s,
             "language": partial_lang,
@@ -1260,19 +1728,41 @@ class SipCallSession:
     async def _on_deepgram_final(self, utt_id: str, transcript: str, metrics: Dict[str, Any]):
         """Handle speech_final / endpointed results from Deepgram."""
         if self.ended or getattr(self, "human_attended", False):
+            logger.info(f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason=call_ended_or_human_attended")
             return
         text = clean_transcript_text(transcript)
         clean_alpha = re.sub(r'[^a-zA-Z0-9\u0900-\u097F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF]', '', text)
         if not text or not clean_alpha or text.lower() in ("", " ", "[silence]", "[noise]", "<silence>", "<noise>", "...", ".", "-"):
             logger.info(f"[DEEPGRAM_STT_EMPTY] utt_id={utt_id} (buffer cleared, no AI response generated)")
+            logger.info(f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason=empty_or_non_alpha")
             return
 
         # Suppress isolated dangling conjunctions and noise/filler fragments from triggering turns
         if text.lower().strip(".,!? ") in _INCOMPLETE_FRAGMENTS:
             logger.info(f"[INCOMPLETE_SPEECH_FRAGMENT] Discarded isolated speech fragment: '{text}' utt_id={utt_id}")
+            logger.info(f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason=isolated_filler_fragment")
             return
 
         now = time.monotonic()
+
+        # Utterance-level deduplication keyed by (call_id, session_id, utt_id);
+        # check immediately before side effects so duplicate finals never re-trigger UI or AI.
+        curr_state = self._get_utt_state(utt_id)
+        event_key = f"{self.call_sid}_{utt_id}_CUSTOMER_FINAL"
+        if curr_state in ("FINAL_RECEIVED", "PROCESSING", "PROCESSED") or utt_id in self._processed_utt_ids or event_key in self._processed_utt_ids:
+            reason = f"utterance_state_{curr_state}" if curr_state else "duplicate_utterance_id"
+            logger.info(
+                f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason={reason}"
+            )
+            logger.info(
+                f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason={reason}"
+            )
+            logger.info(
+                f"[STT_TURN_AGGREGATION] utterance_id={utt_id} partial_count=0 "
+                f"final_transcript='{text}' duplicate_status=DUPLICATE_EVENT accepted_status=REJECTED"
+            )
+            return
 
         has_slot_payload = (
             "@" in text
@@ -1280,47 +1770,237 @@ class SipCallSession:
             or len(re.sub(r'\D', '', text)) >= 7
         )
 
-        # Suppress AI speech echo from becoming CUSTOMER_FINAL (never suppress real email/phone slot turns)
-        if not has_slot_payload and self._is_ai_echo(text):
+        # Suppress AI speech echo ONLY on low-confidence < 3-word utterances (never drop >=3 words or high-confidence >=0.85)
+        conf_val = float((metrics or {}).get("confidence", 0.0) or 0.0)
+        is_high_conf_or_multiword = (len(text.split()) >= 3 or conf_val >= 0.85)
+        if not has_slot_payload and not is_high_conf_or_multiword and self._is_ai_echo(text):
             logger.warning(f"[AI_ECHO_FILTER] Discarded echoed AI transcript from CUSTOMER_FINAL: '{text}' utt_id={utt_id}")
+            logger.info(f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason=ai_echo_filter")
             return
 
-        # If genuine customer speech arrives while AI playback guard is active, interrupt AI playback guard
-        if self._ai_speaking or now < getattr(self, "_ai_speaking_until", 0.0):
-            logger.info(f"[BARGE_IN_STT] Genuine customer final transcript received during AI window: '{text}' utt_id={utt_id}")
-            self._ai_speaking = False
-            self._ai_speaking_until = 0.0
-            self._barge_in_event.set()
-            if self.audio_clear_callback:
+        # Guard against adjacent duplicate Deepgram finals across different utt_ids (e.g. "Hello?" twice in 1.2s)
+        norm_text = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', text).lower().strip()
+        last_norm = getattr(self, "_last_accepted_final_norm", "")
+        last_time = getattr(self, "_last_accepted_final_time", 0.0)
+        last_utt = getattr(self, "_last_accepted_utt_id", None)
+        has_running_prev = bool(
+            (getattr(self, "_active_turn_task", None) and not self._active_turn_task.done())
+            or (getattr(self, "_greeting_task", None) and not self._greeting_task.done())
+        )
+        if (
+            norm_text
+            and norm_text == last_norm
+            and (now - last_time) <= 1.2
+            and (
+                self._ai_speaking
+                or has_running_prev
+                or (last_utt is not None and self._get_utt_state(last_utt) in ("FINAL_RECEIVED", "PROCESSING"))
+            )
+        ):
+            logger.info(
+                f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=adjacent_duplicate_utterance prev_age_ms={round((now - last_time) * 1000)}"
+            )
+            logger.info(f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} reason=adjacent_duplicate_utterance")
+            return
+
+        # Cross-utt_id continuation merge when Deepgram splits a single thought across adjacent utt_ids
+        was_merged = False
+        bypass_hold = bool((metrics or {}).get("_bypass_hold"))
+        if self._held_stt_fragment is not None and not bypass_hold:
+            held_task = getattr(self, "_held_stt_task", None)
+            if held_task and not held_task.done():
+                held_task.cancel()
+            self._held_stt_task = None
+            if (now - self._held_stt_fragment["time"]) <= 2.2:
+                held_text = self._held_stt_fragment["text"]
+                orig_utt_id = utt_id
+                utt_id = self._held_stt_fragment["utt_id"]
+                if text.lower().startswith(held_text.lower()):
+                    merged_text = text
+                else:
+                    merged_text = f"{held_text.rstrip()} {text.lstrip()}".strip()
+                text = merged_text
+                norm_text = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', text).lower().strip()
+                hold_ms = round((now - self._held_stt_fragment["time"]) * 1000)
+                self._held_stt_fragment = None
+                was_merged = True
+                logger.info(
+                    f"[STT_CONTINUATION_RECEIVED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"merged_from_utt_id={orig_utt_id} hold_duration_ms={hold_ms} text='{text}'"
+                )
+                logger.info(
+                    f"[STT_CONTINUATION_MERGED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"merged_from_utt_id={orig_utt_id} merged_text='{text}'"
+                )
+            else:
+                self._held_stt_fragment = None
+
+        # 350ms consecutive-CUSTOMER_FINAL merge window (widened to 1.60s when prior clause is incomplete).
+        # Bypass debounce immediately when booking is actively collecting/correcting a slot value.
+        bs = getattr(self, "booking_session", None)
+        bs_state = str(getattr(getattr(bs, "state", None), "name", getattr(bs, "state", "")) or "").upper()
+        is_booking_in_progress = bool(bs is not None and bs_state not in ("", "IDLE", "NONE", "COMPLETED"))
+        # Hold ONLY 1-word incomplete fragments (e.g., "and", "so", "um", "to") for max 300ms.
+        # NEVER buffer or delay complete utterances (>= 2 words, terminal punctuation .?!, or valid short replies).
+        if not bypass_hold and not was_merged and not self._ai_speaking and not is_booking_in_progress:
+            from src.services.deepgram_stt_service import DeepgramStreamingSession
+            prev_buf = getattr(self, "_consecutive_final_buffer", None)
+            if prev_buf is not None:
+                merge_win = 0.35
+                if (now - prev_buf["time"]) <= merge_win:
+                    held_task = getattr(self, "_held_stt_task", None)
+                    if held_task and not held_task.done():
+                        held_task.cancel()
+                    self._held_stt_task = None
+                    orig_utt_id = utt_id
+                    utt_id = prev_buf["utt_id"]
+                    if text.lower().startswith(prev_buf["text"].lower()):
+                        text = text
+                    else:
+                        text = f"{prev_buf['text'].rstrip()} {text.lstrip()}".strip()
+                    norm_text = re.sub(r'[^\w\s\u0b80-\u0bff\u0900-\u097f\u0c80-\u0cff\u0c00-\u0c7f]', '', text).lower().strip()
+                    self._consecutive_final_buffer = None
+                    was_merged = True
+                    logger.info(
+                        f"[STT_CONSECUTIVE_FINAL_MERGED] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"merged_from_utt_id={orig_utt_id} window_s={merge_win:.2f} merged_text='{text}'"
+                    )
+                else:
+                    self._consecutive_final_buffer = None
+
+            _clean_words = re.sub(r'[.!?,]+$', '', text.lower()).strip().split()
+            _valid_short_replies = {"yes", "no", "yeah", "yep", "nope", "okay", "ok", "sure", "hello", "hi", "hey", "thanks", "bye"}
+            _single_word_incomplete = (
+                len(_clean_words) == 1
+                and _clean_words[0] not in _valid_short_replies
+                and not text.rstrip().endswith((".", "?", "!"))
+                and _clean_words[0] in {"and", "so", "um", "uh", "to", "but", "or", "the", "a", "an", "for", "with", "from", "is", "are", "i", "my"}
+            )
+            if not was_merged and not has_slot_payload and _single_word_incomplete:
+                coro = self._flush_consecutive_final_after_debounce(utt_id, 0.30)
                 try:
-                    self.audio_clear_callback()
-                except Exception:
-                    pass
+                    self._consecutive_final_buffer = {
+                        "utt_id": utt_id, "text": text, "time": now, "metrics": dict(metrics or {}),
+                    }
+                    self._held_stt_task = asyncio.create_task(coro)
+                    await self._emit_transcript_typed("CUSTOMER_PARTIAL", utt_id, text, {"language": self.current_lang})
+                    return
+                except RuntimeError:
+                    coro.close()
+                    self._consecutive_final_buffer = None
 
-        # Normalize text for duplicate check (strip punctuation and whitespace)
-        clean_text = re.sub(r'[^\w\s]', '', text).lower().strip()
-        clean_last = re.sub(r'[^\w\s]', '', getattr(self, "_last_transcript", "") or "").lower().strip()
+        # Hold ONLY 1-word incomplete fragments for max 300ms; complete utterances (>=2 words or .?!) proceed immediately.
+        if not bypass_hold and not was_merged and not has_slot_payload:
+            from src.services.deepgram_stt_service import DeepgramStreamingSession
+            _clean_w2 = re.sub(r'[.!?,]+$', '', text.lower()).strip().split()
+            _valid_short_2 = {"yes", "no", "yeah", "yep", "nope", "okay", "ok", "sure", "hello", "hi", "hey", "thanks", "bye"}
+            _is_1w_frag = (
+                len(_clean_w2) == 1
+                and _clean_w2[0] not in _valid_short_2
+                and not text.rstrip().endswith((".", "?", "!"))
+                and DeepgramStreamingSession._is_incomplete_trailing_clause(text)
+            )
+            if DeepgramStreamingSession._is_complete_conversational_question(text):
+                logger.info(
+                    f"[STT_VALID_QUESTION_ACCEPTED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"text='{text}' reason=complete_conversational_question"
+                )
+            elif _is_1w_frag:
+                prev_task = getattr(self, "_held_stt_task", None)
+                if prev_task and not prev_task.done():
+                    prev_task.cancel()
+                hold_timeout_s = 0.30
+                self._held_stt_fragment = {
+                    "utt_id": utt_id,
+                    "text": text,
+                    "time": now,
+                    "metrics": dict(metrics or {}),
+                }
+                self._set_utt_state(utt_id, "RECEIVING_PARTIAL")
+                logger.info(
+                    f"[STT_FRAGMENT_HELD] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"text='{text}' hold_ms={int(hold_timeout_s * 1000)} reason=single_word_incomplete_fragment"
+                )
+                logger.info(
+                    f"[STT_INCOMPLETE_FRAGMENT_HELD] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"text='{text}' reason=single_word_incomplete_fragment"
+                )
+                await self._emit_transcript_typed("CUSTOMER_PARTIAL", utt_id, text, {"language": self.current_lang})
+                coro = self._release_held_stt_fragment(utt_id, hold_timeout_s)
+                try:
+                    self._held_stt_task = asyncio.create_task(coro)
+                except RuntimeError:
+                    coro.close()
+                return
 
-        # Deduplicate using call_id + utterance_id + event_type
-        event_key = f"{self.call_sid}_{utt_id}_CUSTOMER_FINAL"
-        if utt_id in self._processed_utt_ids or event_key in self._processed_utt_ids:
-            logger.info(f"[STT] Duplicate utterance_id/event ignored: {event_key}")
-            return
+        self._last_accepted_final_norm = norm_text
+        self._last_accepted_final_time = now
+        self._last_accepted_utt_id = utt_id
 
-        # Suppress duplicate identical/near-identical transcript arriving within 1.5s (only if AI has not spoken in between)
-        last_ai_end = getattr(self, "_last_ai_speak_end_time", 0.0)
-        last_tr_time = getattr(self, "_last_transcript_time", 0.0)
-        if not has_slot_payload and clean_text and clean_text == clean_last and (now - last_tr_time) < 1.5 and last_ai_end < last_tr_time:
-            logger.info(f"[STT] Duplicate transcript within 1.5s ignored: '{text}' utt_id={utt_id}")
-            return
+        # Allocate authoritative turn_id and response_id BEFORE barge-in/logging so every event shares the same IDs
+        _prev_tid_before_alloc = getattr(self, "_active_turn_id", 0)
+        if metrics is None:
+            metrics = {}
+        auth_turn_id, auth_resp_id = self._allocate_authoritative_turn_ids(metrics)
 
-        # If this is a stale shorter prefix of the already-processed full turn within 1.2s, ignore it
-        if not has_slot_payload and clean_last and clean_text and len(clean_text) < len(clean_last) and clean_last.startswith(clean_text) and (now - last_tr_time) < 1.2:
-            logger.info(f"[STT] Stale lagging fragment ignored (full turn already accepted): '{text}' utt_id={utt_id}")
-            return
-
+        # Lock utterance state as FINAL_RECEIVED immediately before any await/side effects
+        self._set_utt_state(utt_id, "FINAL_RECEIVED")
         self._processed_utt_ids.append(utt_id)
         self._processed_utt_ids.append(event_key)
+        logger.info(
+            f"[STT_FINAL_ACCEPTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={auth_turn_id} response_id={auth_resp_id} final_transcript='{text}' accepted=true"
+        )
+        logger.info(
+            f"[CUSTOMER_FINAL_ACCEPTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={auth_turn_id} response_id={auth_resp_id} timestamp={time.time():.4f} text='{text[:80]}'"
+        )
+
+        # If genuine customer final speech arrives while AI playback or prior turn task is active, interrupt immediately
+        # Refinement: during LLM/TTS generation before audio playback starts (was_speaking=False),
+        # ignore 1-word check-ins like "Hello?" so in-flight responses are not cancelled prematurely.
+        cur_active_tid = _prev_tid_before_alloc
+        cur_active_terminal = (cur_active_tid > 0 and self._get_turn_state(cur_active_tid) in self._TURN_TERMINAL_STATES)
+        has_running_prev_task = bool(
+            (not cur_active_terminal)
+            and (
+                (getattr(self, "_active_turn_task", None) and not self._active_turn_task.done())
+                or (getattr(self, "_greeting_task", None) and not self._greeting_task.done())
+            )
+        )
+        pycall_act = getattr(self, "pyvoip_call", None)
+        _pmout_q_bytes = 0
+        if pycall_act and hasattr(pycall_act, "RTPClients") and pycall_act.RTPClients:
+            _pmout_act = getattr(pycall_act.RTPClients[0], "pmout", None)
+            if _pmout_act is not None:
+                _pmout_q_bytes = getattr(_pmout_act, "queue_depth_bytes", 0) or 0
+        is_actively_speaking = bool(
+            (not cur_active_terminal)
+            and (self._ai_speaking or now < getattr(self, "_ai_speaking_until", 0.0) or _pmout_q_bytes >= 160)
+        )
+        llm_wait_stalled = bool(
+            has_running_prev_task
+            and getattr(self, "_llm_stream_wait_started", 0.0) > 0
+            and (now - getattr(self, "_llm_stream_wait_started", 0.0)) > 3.0
+        )
+        word_count = len(text.split())
+        if is_actively_speaking or llm_wait_stalled or (has_running_prev_task and word_count >= 2):
+            logger.info(f"[BARGE_IN_STT] Customer final speech detected during active AI turn/playback: '{text}' utt_id={utt_id}")
+            if self.booking_session:
+                self.booking_session.greeting_sent = True
+            self._trigger_barge_in(
+                reason="customer_final_speech",
+                new_turn_id=None,
+                utt_id=utt_id,
+                transcript_preview=text,
+            )
+        elif has_running_prev_task and word_count < 2:
+            logger.info(
+                f"[BARGE_IN_IGNORED] call_id={self.call_sid} utt_id={utt_id} "
+                f"text='{text}' reason=short_checkin_while_generating"
+            )
+
         self._last_transcript = text
         self._last_transcript_time = now
         # Reset inactivity watchdog: customer is actively speaking
@@ -1417,6 +2097,8 @@ class SipCallSession:
                     f"\n  switch_result=AMBIGUOUS"
                 )
                 logger.info(f"[LANG_SWITCH_INCOMPLETE_PROMPT] Incomplete request '{text}' -> Asking clarification in '{self.current_lang}'")
+                await self._begin_turn_preemption(text, metrics, reason="language_clarification")
+                self._barge_in_event.clear()
                 await self._speak(clarification_msg, "language_clarification", metrics)
                 return
 
@@ -1440,6 +2122,8 @@ class SipCallSession:
                 f"\n  switch_result=AMBIGUOUS"
             )
             logger.info(f"[LANG_SWITCH_AMBIGUOUS_PROMPT] Ambiguous request '{text}' after '{prefix_used}' -> Asking clarification in '{self.current_lang}'")
+            await self._begin_turn_preemption(text, metrics, reason="language_clarification")
+            self._barge_in_event.clear()
             await self._speak(clarification_msg, "language_clarification", metrics)
             return
 
@@ -1499,6 +2183,7 @@ class SipCallSession:
 
                 self.session_history.append({"role": "user", "text": text})
                 self.session_history.append({"role": "model", "text": switch_msg})
+                self._record_context_ai_turn(text, switch_msg, "CHANGE_LANGUAGE")
                 self._messages.append({"role": "user", "text": text, "intent": "CHANGE_LANGUAGE"})
                 self._messages.append({"role": "assistant", "text": switch_msg, "intent": "CHANGE_LANGUAGE"})
                 asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", text, "CHANGE_LANGUAGE"))
@@ -1508,6 +2193,7 @@ class SipCallSession:
                 metrics["source"] = "LANGUAGE_SWITCH"
                 metrics["language"] = self.current_lang
                 logger.info(f"[LANG_SWITCH_EXECUTED] call_id={self.call_sid} new_lang={target_lang} response='{switch_msg}'")
+                await self._begin_turn_preemption(text, metrics, reason="language_switch")
                 self._barge_in_event.clear()
                 await self._speak(switch_msg, "language_switch", metrics)
                 return
@@ -1579,16 +2265,156 @@ class SipCallSession:
         metrics["utt_id"] = utt_id
         metrics["language"] = self.current_lang
         metrics["detected_language"] = stt_detected_lang or self.current_lang
-        await self._emit_transcript_typed("CUSTOMER_FINAL", utt_id, text, {
-            "source": "CUSTOMER",
-            "confidence": metrics.get("confidence", 1.0),
-            "audio_duration_s": audio_dur_s,
-            "stt_latency_ms": stt_latency_ms,
-            "language": self.current_lang,
-            "detected_language": stt_detected_lang or self.current_lang,
-        })
+        try:
+            await self._emit_transcript_typed("CUSTOMER_FINAL", utt_id, text, {
+                "source": "CUSTOMER",
+                "confidence": metrics.get("confidence", 1.0),
+                "audio_duration_s": audio_dur_s,
+                "stt_latency_ms": stt_latency_ms,
+                "language": self.current_lang,
+                "detected_language": stt_detected_lang or self.current_lang,
+            })
+        except Exception as emit_exc:
+            logger.warning(f"[STT_EMIT_WARN] call_id={self.call_sid} utterance_id={utt_id} error={emit_exc}")
 
-        await self._run_ai_pipeline(text, metrics)
+        if not self._claim_ai_trigger(utt_id):
+            logger.warning(
+                f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=duplicate_ai_trigger_already_claimed"
+            )
+            logger.warning(
+                f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={auth_turn_id} response_id={auth_resp_id} reason=duplicate_ai_trigger_already_claimed"
+            )
+            logger.info(
+                f"[AI_DISPATCH_DECISION] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={auth_turn_id} response_id={auth_resp_id} status=INTENTIONALLY_IGNORED reason=duplicate_ai_trigger_already_claimed"
+            )
+            return
+        logger.info(
+            f"[AI_DISPATCH_STARTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={auth_turn_id} response_id={auth_resp_id} text='{text[:60]}'"
+        )
+        logger.info(
+            f"[AI_DISPATCH_DECISION] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={auth_turn_id} response_id={auth_resp_id} status=DISPATCHED"
+        )
+        metrics["t_dispatch"] = time.monotonic()
+        self._set_utt_state(utt_id, "PROCESSING")
+        if getattr(self, "_use_async_turn_dispatch", False):
+            # Bounded per-call non-blocking dispatch: never block Deepgram _recv_loop during LLM/TTS/playback
+            if len(self._turn_tasks) >= 8:
+                done_tasks = [t for t in self._turn_tasks if t.done()]
+                for dt in done_tasks:
+                    self._turn_tasks.discard(dt)
+            turn_task = asyncio.create_task(
+                self._run_ai_pipeline(text, metrics),
+                name=f"turn_{self.call_sid}_{utt_id}",
+            )
+            self._active_turn_task = turn_task
+            self._turn_tasks.add(turn_task)
+            def _on_turn_task_done(t: asyncio.Task, _cid=self.call_sid, _uid=utt_id, _tid=auth_turn_id, _rid=auth_resp_id):
+                self._turn_tasks.discard(t)
+                if t.cancelled():
+                    logger.info(
+                        f"[AI_DISPATCH_DECISION] call_id={_cid} utterance_id={_uid} "
+                        f"turn_id={_tid} response_id={_rid} status=CANCELLED_BY_NEWER_TURN"
+                    )
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    logger.error(
+                        f"[AI_DISPATCH_DECISION] call_id={_cid} utterance_id={_uid} "
+                        f"turn_id={_tid} response_id={_rid} status=FAILED_WITH_REASON error={exc}",
+                        exc_info=(type(exc), exc, exc.__traceback__),
+                    )
+            turn_task.add_done_callback(_on_turn_task_done)
+            return
+        try:
+            await self._run_ai_pipeline(text, metrics)
+        except asyncio.CancelledError:
+            logger.warning(
+                f"[TURN_TASK_CANCELLED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={metrics.get('turn_id')} reason=dispatch_cancelled"
+            )
+            logger.warning(
+                f"[AI_DISPATCH_DECISION] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={auth_turn_id} response_id={auth_resp_id} status=CANCELLED_BY_NEWER_TURN"
+            )
+        except Exception as _disp_err:
+            logger.error(
+                f"[AI_DISPATCH_DECISION] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={auth_turn_id} response_id={auth_resp_id} status=FAILED_WITH_REASON error={_disp_err}",
+                exc_info=True,
+            )
+            raise
+            logger.warning(
+                f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={metrics.get('turn_id')} reason=cancelled"
+            )
+        except Exception as pipe_exc:
+            logger.error(
+                f"[AI_DISPATCH_FAILED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={metrics.get('turn_id')} error={pipe_exc}",
+                exc_info=True,
+            )
+            logger.error(
+                f"[STT_DROPPED_REASON] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=ai_pipeline_exception error={pipe_exc}",
+                exc_info=True,
+            )
+            raise
+        finally:
+            self._set_utt_state(utt_id, "PROCESSED")
+
+    async def _flush_consecutive_final_after_debounce(self, expected_utt_id: str, debounce_s: float):
+        """Flush buffered CUSTOMER_FINAL after 350ms if no consecutive split final arrived to merge."""
+        try:
+            await asyncio.sleep(debounce_s)
+            if self.ended or getattr(self, "human_attended", False):
+                return
+            buf = getattr(self, "_consecutive_final_buffer", None)
+            if not buf or buf.get("utt_id") != expected_utt_id:
+                return
+            self._consecutive_final_buffer = None
+            self._held_stt_task = None
+            logger.info(
+                f"[STT_DEBOUNCE_FLUSHED] call_id={self.call_sid} utterance_id={expected_utt_id} "
+                f"text='{buf['text']}'"
+            )
+            release_metrics = dict(buf.get("metrics") or {})
+            release_metrics["_bypass_hold"] = True
+            await self._on_deepgram_final(expected_utt_id, buf["text"], release_metrics)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error(
+                f"[STT_DEBOUNCE_FLUSH_ERROR] call_id={self.call_sid} utterance_id={expected_utt_id} error={exc}",
+                exc_info=True,
+            )
+
+    async def _release_held_stt_fragment(self, expected_utt_id: str, hold_timeout_s: float):
+        """Bounded release timer: if no continuation arrives before timeout, release held transcript to AI."""
+        try:
+            if hold_timeout_s > 0:
+                await asyncio.sleep(hold_timeout_s)
+            if self.ended or getattr(self, "human_attended", False):
+                return
+            held = getattr(self, "_held_stt_fragment", None)
+            if not held or held.get("utt_id") != expected_utt_id:
+                return
+            self._held_stt_fragment = None
+            self._held_stt_task = None
+            hold_ms = round((time.monotonic() - held.get("time", time.monotonic())) * 1000)
+            logger.info(
+                f"[STT_HOLD_TIMEOUT_RELEASED] call_id={self.call_sid} utterance_id={expected_utt_id} "
+                f"hold_duration_ms={hold_ms} release_reason=hold_timeout_no_continuation"
+            )
+            release_metrics = dict(held.get("metrics") or {})
+            release_metrics["_bypass_hold"] = True
+            await self._on_deepgram_final(expected_utt_id, held["text"], release_metrics)
+        except asyncio.CancelledError:
+            pass
 
     # ── Task A: VAD + Speech Segmentation ─────────────────────────
 
@@ -1621,7 +2447,7 @@ class SipCallSession:
                     return max(_SILENCE_TIMEOUT_S, _COLLECTING_GRACE_S)
             return min(_SILENCE_TIMEOUT_S, 0.38)
 
-        while not self.ended:
+        while not self.ended and not getattr(self, "_fallback_stopping", False):
             try:
                 frame = await asyncio.wait_for(self._audio_queue.get(), timeout=0.04)
             except asyncio.TimeoutError:
@@ -1774,7 +2600,7 @@ class SipCallSession:
 
     async def _ai_processing_loop(self):
         """Drain _stt_queue and run full AI pipeline per utterance."""
-        while not self.ended:
+        while not self.ended and not (getattr(self, "_fallback_stopping", False) and self._stt_queue.empty()):
             try:
                 utt_item = await asyncio.wait_for(self._stt_queue.get(), timeout=0.2)
             except asyncio.TimeoutError:
@@ -1787,9 +2613,16 @@ class SipCallSession:
                 utt_id, audio_seg, speech_start, vad_end = utt_item
                 speech_end = vad_end
             await self._emit_status("processing")
-            await self._process_speech(utt_id, audio_seg, speech_start, speech_end, vad_end)
-            if not self.ended and not self._ai_speaking:
-                await self._emit_status("listening")
+            prev_stt_task = getattr(self, "_active_stt_task", None)
+            if prev_stt_task and not prev_stt_task.done():
+                prev_stt_task.cancel()
+            stt_task = asyncio.create_task(
+                self._process_speech(utt_id, audio_seg, speech_start, speech_end, vad_end),
+                name=f"stt_{self.call_sid}_{utt_id}",
+            )
+            self._active_stt_task = stt_task
+            self._turn_tasks.add(stt_task)
+            stt_task.add_done_callback(lambda t: self._turn_tasks.discard(t))
 
     async def _process_partial_speech(self, utt_id: str, audio_bytes: bytes, speech_start: Optional[float]):
         """Non-blocking live partial STT transcription for streaming frontend updates."""
@@ -1805,6 +2638,17 @@ class SipCallSession:
             partial_text = partial_text.strip()
             from src.utils.text_sanitizer import is_whisper_hallucination
             if partial_text and not is_whisper_hallucination(partial_text):
+                if self._get_utt_state(utt_id) in ("FINAL_RECEIVED", "PROCESSING", "PROCESSED"):
+                    logger.info(
+                        f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"reason=utterance_state_{self._get_utt_state(utt_id)}"
+                    )
+                    return
+                self._set_utt_state(utt_id, "RECEIVING_PARTIAL")
+                logger.info(
+                    f"[STT_PARTIAL_UPDATED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"partial_length={len(partial_text)} provisional_message_updated=True"
+                )
                 await self._emit_transcript_typed("CUSTOMER_PARTIAL", utt_id, partial_text)
         except Exception as exc:
             logger.debug(f"[PARTIAL_STT] {exc}")
@@ -1819,9 +2663,13 @@ class SipCallSession:
     async def _process_speech(self, utt_id: str, audio_bytes: bytes, speech_start: float, speech_end: float, vad_end: float):
         if self.ended or getattr(self, "human_attended", False) or not audio_bytes or len(audio_bytes) < 320:
             return
-        if utt_id in self._processed_utt_ids:
-            logger.info(f"[STT] Duplicate utterance_id={utt_id} skipped")
+        if utt_id in self._processed_utt_ids or self._get_utt_state(utt_id) in ("FINAL_RECEIVED", "PROCESSING", "PROCESSED"):
+            logger.info(
+                f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"reason=fallback_utterance_already_processed"
+            )
             return
+        self._set_utt_state(utt_id, "FINAL_RECEIVED")
         self._processed_utt_ids.append(utt_id)  # Idempotent registration
         # Reset inactivity watchdog: customer is actively speaking
         self._last_activity_time = time.monotonic()
@@ -1929,7 +2777,25 @@ class SipCallSession:
             f"\n  audio_source=CUSTOMER_RTP"
         )
 
+        logger.info(
+            f"[STT_FINAL_ACCEPTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"final_transcript='{text}' accepted=true"
+        )
+        logger.info(
+            f"[CUSTOMER_FINAL_ACCEPTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={getattr(self, '_active_turn_id', 0)} timestamp={time.time():.4f} text='{text[:80]}'"
+        )
         await self._emit_transcript_typed("CUSTOMER_FINAL", utt_id, text)
+        logger.info(
+            f"[STT_TURN_AGGREGATION] utterance_id={utt_id} partial_count=1 "
+            f"final_transcript='{text}' duplicate_status=NONE accepted_status=ACCEPTED"
+        )
+        dg = getattr(self, "deepgram_session", None)
+        if dg is not None and hasattr(dg, "note_external_final"):
+            try:
+                dg.note_external_final(text)
+            except Exception:
+                pass
 
         try:
             from src.sockets.socket_manager import sio
@@ -1945,7 +2811,76 @@ class SipCallSession:
         except Exception as e:
             logger.warning(f"[AUDIO MONITOR] {e}")
 
-        await self._run_ai_pipeline(text, metrics)
+        if not self._claim_ai_trigger(utt_id):
+            return
+        self._set_utt_state(utt_id, "PROCESSING")
+        if getattr(self, "_use_async_turn_dispatch", False):
+            # Bounded per-call non-blocking dispatch: never block Deepgram _recv_loop during LLM/TTS/playback
+            if len(self._turn_tasks) >= 8:
+                done_tasks = [t for t in self._turn_tasks if t.done()]
+                for dt in done_tasks:
+                    self._turn_tasks.discard(dt)
+            turn_task = asyncio.create_task(
+                self._run_ai_pipeline(text, metrics),
+                name=f"turn_{self.call_sid}_{utt_id}",
+            )
+            self._active_turn_task = turn_task
+            self._turn_tasks.add(turn_task)
+            turn_task.add_done_callback(lambda t: self._turn_tasks.discard(t))
+            return
+        try:
+            await self._run_ai_pipeline(text, metrics)
+        finally:
+            self._set_utt_state(utt_id, "PROCESSED")
+
+    async def _flush_consecutive_final_after_debounce(self, expected_utt_id: str, debounce_s: float):
+        """Flush buffered CUSTOMER_FINAL after 350ms if no consecutive split final arrived to merge."""
+        try:
+            await asyncio.sleep(debounce_s)
+            if self.ended or getattr(self, "human_attended", False):
+                return
+            buf = getattr(self, "_consecutive_final_buffer", None)
+            if not buf or buf.get("utt_id") != expected_utt_id:
+                return
+            self._consecutive_final_buffer = None
+            self._held_stt_task = None
+            logger.info(
+                f"[STT_DEBOUNCE_FLUSHED] call_id={self.call_sid} utterance_id={expected_utt_id} "
+                f"text='{buf['text']}'"
+            )
+            release_metrics = dict(buf.get("metrics") or {})
+            release_metrics["_bypass_hold"] = True
+            await self._on_deepgram_final(expected_utt_id, buf["text"], release_metrics)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.error(
+                f"[STT_DEBOUNCE_FLUSH_ERROR] call_id={self.call_sid} utterance_id={expected_utt_id} error={exc}",
+                exc_info=True,
+            )
+
+    async def _release_held_stt_fragment(self, expected_utt_id: str, hold_timeout_s: float):
+        """Bounded release timer: if no continuation arrives before timeout, release held transcript to AI."""
+        try:
+            if hold_timeout_s > 0:
+                await asyncio.sleep(hold_timeout_s)
+            if self.ended or getattr(self, "human_attended", False):
+                return
+            held = getattr(self, "_held_stt_fragment", None)
+            if not held or held.get("utt_id") != expected_utt_id:
+                return
+            self._held_stt_fragment = None
+            self._held_stt_task = None
+            hold_ms = round((time.monotonic() - held.get("time", time.monotonic())) * 1000)
+            logger.info(
+                f"[STT_HOLD_TIMEOUT_RELEASED] call_id={self.call_sid} utterance_id={expected_utt_id} "
+                f"hold_duration_ms={hold_ms} release_reason=hold_timeout_no_continuation"
+            )
+            release_metrics = dict(held.get("metrics") or {})
+            release_metrics["_bypass_hold"] = True
+            await self._on_deepgram_final(expected_utt_id, held["text"], release_metrics)
+        except asyncio.CancelledError:
+            pass
 
     # ── NLP + Booking + LLM ───────────────────────────────────────
 
@@ -1953,41 +2888,80 @@ class SipCallSession:
         if self.ended or not transcription or not transcription.strip():
             return
 
-        # Immediate abort of any in-flight LLM streaming or audio playback before waiting for lock
-        if getattr(self, "_active_stream_abort", None):
-            try:
-                self._active_stream_abort.set()
-            except Exception:
-                pass
-        self._barge_in_event.set()
-        if self.audio_clear_callback:
-            try:
-                self.audio_clear_callback()
-            except Exception:
-                pass
+        if metrics is None:
+            metrics = {}
+
+        utt_id = metrics.get("utt_id", getattr(self, "_last_utt_id", "utt_?"))
+        turn_id = await self._begin_turn_preemption(transcription, metrics, reason="new_customer_turn")
 
         async with self._pipeline_lock:
-            if self.ended:
+            if self._is_turn_stale(turn_id):
+                logger.info(
+                    f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                    f"active_turn_id={self._active_turn_id} stage=before_pipeline_lock"
+                )
+                logger.info(
+                    f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} reason=stale_turn_before_pipeline_lock"
+                )
                 return
             t_ai_start = time.monotonic()
-            if metrics is None:
-                metrics = {}
-            utt_id = metrics.get("utt_id", getattr(self, "_last_utt_id", "utt_?"))
             resp_id = metrics.get("response_id") or f"resp_{uuid.uuid4().hex[:8]}"
             metrics["response_id"] = resp_id
             logger.info(
                 f"[AI_RESPONSE_PIPELINE_STARTED] call_id={self.call_sid} utterance_id={utt_id} "
-                f"response_id={resp_id} text='{transcription}'"
+                f"turn_id={turn_id} response_id={resp_id} text='{transcription}'"
             )
             try:
                 await self._run_ai_pipeline_locked(transcription, metrics)
+            except asyncio.CancelledError:
+                logger.info(
+                    f"[TURN_TASK_CANCELLED] call_id={self.call_sid} turn_id={turn_id} "
+                    f"active_turn_id={self._active_turn_id} utterance_id={utt_id} response_id={resp_id}"
+                )
+                logger.info(
+                    f"[RESPONSE_CANCELLED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={resp_id} timestamp={time.time():.4f}"
+                )
+            except Exception as _pipe_err:
+                logger.error(
+                    f"[AI_DISPATCH_FAILED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={resp_id} error={_pipe_err}",
+                    exc_info=True,
+                )
+                raise
             finally:
+                if getattr(self, "_active_turn_task", None) is self._safe_current_task():
+                    self._active_turn_task = None
                 logger.info(
                     f"[AI_RESPONSE_PIPELINE_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
-                    f"response_id={metrics.get('response_id', resp_id)} duration_ms={round((time.monotonic() - t_ai_start) * 1000)}"
+                    f"turn_id={turn_id} response_id={metrics.get('response_id', resp_id)} "
+                    f"duration_ms={round((time.monotonic() - t_ai_start) * 1000)}"
                 )
 
     async def _run_ai_pipeline_locked(self, transcription: str, metrics: Dict[str, Any] = None):
+        if metrics is None:
+            metrics = {}
+        turn_id = metrics.get("turn_id")
+        if turn_id is None:
+            self._turn_counter += 1
+            turn_id = self._turn_counter
+            self._active_turn_id = turn_id
+            metrics["turn_id"] = turn_id
+            self._set_rtp_active_turn(turn_id)
+
+        if self._is_turn_stale(turn_id):
+            logger.info(
+                f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                f"active_turn_id={self._active_turn_id} stage=pipeline_entry"
+            )
+            logger.info(
+                f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={metrics.get('utt_id', 'utt_?')} "
+                f"turn_id={turn_id} reason=stale_turn_pipeline_entry"
+            )
+            return
+
+        self._active_turn_task = self._safe_current_task()
         self._barge_in_event.clear()
         if getattr(self, "_active_stream_abort", None):
             try:
@@ -1998,8 +2972,6 @@ class SipCallSession:
         stream_abort = threading.Event()
         self._active_stream_abort = stream_abort
 
-        if metrics is None:
-            metrics = {}
         t_ai_start = time.monotonic()
         metrics["ai_start"] = t_ai_start
         utt_id = metrics.get("utt_id", getattr(self, "_last_utt_id", "utt_?"))
@@ -2011,17 +2983,26 @@ class SipCallSession:
         turn_key = (self.call_sid, str(utt_id))
         if utt_id and utt_id != "utt_?" and turn_key in self._processed_turns:
             logger.info(f"[TURN_IDEMPOTENCY] Turn {turn_key} already processed. Suppressing duplicate processing.")
+            logger.info(
+                f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} reason=duplicate_turn_idempotency"
+            )
             return
         self._processed_turns.add(turn_key)
 
         if getattr(self.booking_session, "state", "") in (BookingState.CALL_TERMINATING, BookingState.CALL_COMPLETED) or self.ended:
             logger.info(f"[CALL_TERMINATING] Suppressing utterance processing during call completion: '{transcription}'")
+            logger.info(
+                f"[AI_DISPATCH_SKIPPED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} reason=call_terminating_or_ended"
+            )
             return
 
-        # Generate a fresh unique response ID for this customer turn
-        response_id = f"resp_{uuid.uuid4().hex[:8]}"
+        # Preserve authoritative response_id created at dispatch / pipeline start
+        response_id = metrics.get("response_id") or f"resp_{uuid.uuid4().hex[:8]}"
         self._current_response_id = response_id
         metrics["response_id"] = response_id
+        self._set_turn_state(turn_id, "GENERATING", reason="pipeline_started")
 
         logger.info(
             f"\n[CONVERSATION_RECEIVED]"
@@ -2036,6 +3017,23 @@ class SipCallSession:
             f"\n[STATE_BEFORE]"
             f"\n  state={state_before.get('state')}"
         )
+
+        # Retrieve persistent conversation context before handling the turn (restoring history if needed)
+        t_ctx_0 = time.monotonic()
+        conv_ctx = None
+        try:
+            from src.services.context_service import context_service
+            conv_ctx = context_service.retrieve_context(
+                call_id=self.call_sid,
+                session_id=self.session_id,
+                organization_id=self.organization_id or 1,
+                source="sip_call_handler",
+            )
+            if not self.session_history and getattr(conv_ctx, "history", None):
+                self.session_history = list(conv_ctx.history)
+        except Exception as _ctx_ret_err:
+            logger.warning(f"[CONTEXT_RETRIEVE_ERR] call_id={self.call_sid}: {_ctx_ret_err}")
+        metrics["context_latency_ms"] = max(1, round((time.monotonic() - t_ctx_0) * 1000))
 
         lang_res = language_service.resolve_call_language_turn(
             transcription,
@@ -2064,7 +3062,7 @@ class SipCallSession:
         )
 
         # Low confidence STT check (< 0.25) & noisy short-turn guard (< 0.68) — never waste RAG + LLM on garbled noise
-        _valid_short_tokens = {"yes", "yeah", "yep", "ok", "okay", "sure", "no", "nope", "சரி", "ஆமாம்", "ஆமா", "வேண்டாம்", "இல்லை", "sari", "aamaam", "venam", "vendaam", "illa"}
+        _valid_short_tokens = {"yes", "yeah", "yep", "ok", "okay", "sure", "no", "nope", "you", "me", "myself", "hello", "hi", "சரி", "ஆமாம்", "ஆமா", "வேண்டாம்", "இல்லை", "sari", "aamaam", "venam", "vendaam", "illa"}
         _is_email_utterance = (
             getattr(self.booking_session, "last_asked_field", None) == "email"
             or any(w in txt_lower for w in ("@", "gmail", "yahoo", "outlook", ".com", ".in", ".org", "dot com"))
@@ -2306,11 +3304,7 @@ class SipCallSession:
                     self._messages.append({"role": "user", "text": transcription, "intent": intent_name})
                     self.session_history.append({"role": "user", "text": transcription})
                     self.session_history.append({"role": "model", "text": response_text})
-                    try:
-                        from src.services.context_service import context_service
-                        context_service.process_ai_turn(call_id=self.call_sid, response_text=response_text, session=self.booking_session)
-                    except Exception as _ce:
-                        logger.warning(f"[CONTEXT] process_ai_turn error: {_ce}")
+                    self._record_context_ai_turn(transcription, response_text, intent_name, turn_id=turn_id)
                     asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", transcription, intent_name))
 
                     metrics["response_id"] = response_id
@@ -2329,7 +3323,8 @@ class SipCallSession:
             and not any(p in txt_lower for p in ["galaxy", "voice agent", "hrms", "erp", "crm", "survey", "project management"])
         )
 
-        # Update and persist active discussion topic and context dynamically
+        # Update and persist active discussion topic, entities, and follow-up context dynamically
+        followup_info = {}
         try:
             from src.services.context_service import context_service
             ctx = context_service.process_user_turn(
@@ -2339,8 +3334,11 @@ class SipCallSession:
                 organization_id=self.organization_id or 1,
                 session=self.booking_session,
                 history=self.session_history,
+                language=getattr(self, "preferred_response_language", "en"),
             )
             if _is_broad_recommendation:
+                if ctx.active_topic:
+                    ctx.previous_topic = ctx.active_topic
                 ctx.active_topic = None
                 self.booking_session.current_topic = None
                 self.booking_session.booking_data.pop("current_topic", None)
@@ -2348,6 +3346,13 @@ class SipCallSession:
                 self.booking_session.current_topic = ctx.active_topic
                 self.booking_session.booking_data["current_topic"] = ctx.active_topic
                 self.booking_session.booking_data["last_discussed_product"] = ctx.active_topic
+            conv_ctx = ctx
+            followup_info = context_service.resolve_followup_context(
+                call_id=self.call_sid,
+                text=transcription,
+                session_id=self.session_id,
+                organization_id=self.organization_id or 1,
+            )
         except Exception as _ctx_err:
             logger.warning(f"[CONTEXT_SERVICE] process_user_turn error: {_ctx_err}")
 
@@ -2542,6 +3547,7 @@ class SipCallSession:
             self._messages.append({"role": "user", "text": transcription, "intent": intent_name})
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": cancel_msg})
+            self._record_context_ai_turn(transcription, cancel_msg, intent_name, turn_id=turn_id)
             asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", transcription, intent_name))
 
             metrics["response_id"] = response_id
@@ -2563,10 +3569,27 @@ class SipCallSession:
         # 2. Check for Topic/Intent Switch vs Booking Flow
         # CRITICAL: Never let NLP intent misclassifications ("greeting", "general_question", etc.)
         # override an active booking state when the customer is answering a booking prompt (e.g. name, phone, email, date, time).
+        _topic_correction_phrase = (
+            any(w in txt_lower for w in ["erp", "hrms", "payroll", "voice agent", "crm", "software", "product", "products"])
+            and not any(w in txt_lower for w in ["book", "schedule", "appointment", "demo", "callback"])
+        )
+        if _topic_correction_phrase and getattr(self.booking_session, "booking_consent", False):
+            # Previous demo suggestion/consent must not lock subsequent topic/product inquiries into booking
+            self.booking_session.booking_consent = False
+            if self.booking_session.state == BookingState.BOOKING_STARTED or not (self.booking_session.date or self.booking_session.time):
+                self.booking_session.state = BookingState.IDLE
+
+        _INFO_AND_TOPIC_INTENTS = (
+            "emergency/urgent request", "transfer request", "product_information", "product_inquiry",
+            "service_information", "product_service_query", "company_information", "organization_information",
+            "staff_lookup", "staff_availability", "doctor_information", "demo_rejection",
+            "erp_inquiry", "hrms_inquiry", "pricing_inquiry", "technical_question", "connection_reassurance",
+        )
         is_intent_switch = (
             demo_rejection_detected
-            or intent_name in ("emergency/urgent request", "transfer request", "product_information", "service_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information", "demo_rejection")
-            or (not (self.booking_session.is_active() and getattr(self.booking_session, "booking_consent", False)) and (is_informational_query or intent_name in ("department_list", "doctor_list", "service_information", "product_information", "product_service_query", "company_information", "organization_information", "staff_lookup", "staff_availability", "doctor_information", "general_question", "faq")))
+            or _topic_correction_phrase
+            or intent_name in _INFO_AND_TOPIC_INTENTS
+            or (not (self.booking_session.is_active() and getattr(self.booking_session, "booking_consent", False)) and (is_informational_query or intent_name in ("department_list", "doctor_list", "general_question", "faq")))
             or booking_state_service.check_and_handle_intent_switch(self.booking_session, intent_name, transcription)
         )
 
@@ -2590,6 +3613,7 @@ class SipCallSession:
             ack_msg = booking_state_service.get_appointment_or_demo_details(self.booking_session)
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": ack_msg})
+            self._record_context_ai_turn(transcription, ack_msg, "appointment_details_inquiry", turn_id=turn_id)
             metrics["response_id"] = response_id
             metrics["ai_end"] = time.monotonic()
             metrics["ai_latency"] = metrics["ai_end"] - t_ai_start
@@ -2693,6 +3717,7 @@ class SipCallSession:
                 ack_msg = "Of course, no problem! I can explain all the features right here. What would you like to know about our products?"
             self.session_history.append({"role": "user", "text": transcription})
             self.session_history.append({"role": "model", "text": ack_msg})
+            self._record_context_ai_turn(transcription, ack_msg, "demo_rejection_ack", turn_id=turn_id)
             metrics["response_id"] = response_id
             metrics["ai_end"] = time.monotonic()
             metrics["ai_latency"] = metrics["ai_end"] - t_ai_start
@@ -2738,6 +3763,42 @@ class SipCallSession:
                     if not self._barge_in_event.is_set() and not self.ended:
                         from src.services.sip_call_handler import terminate_call
                         await terminate_call(self.call_sid, reason="CALL_COMPLETED_AFTER_FAREWELL")
+                return
+
+        # ── Fast-Path Connection Reassurance ("Hello?", "Are you there?", "What happened?", "Can you hear me?") ──
+        _reassure_norm = re.sub(r'[?!.,]+$', '', txt_lower).strip()
+        if _reassure_norm in {"hello", "are you there", "what happened", "can you hear me", "hello are you there", "you there"} and not self.booking_session.is_active() and self.session_history:
+            _cur_t = getattr(self.booking_session, "current_topic", None)
+            if self.current_lang == "ta":
+                _reassure_msg = f"ஆமாம், நான் கேட்டுட்டு இருக்கேன்! நாம {_cur_t} பத்தி பேசிட்டு இருந்தோம், சொல்லுங்க." if _cur_t else "ஆமாம், நான் கேட்டுட்டு இருக்கேன்! சொல்லுங்க, எப்படி உதவலாம்?"
+            else:
+                _reassure_msg = f"Yes, I'm right here! We were discussing {_cur_t}—how would you like to continue?" if _cur_t else "Yes, I'm right here! Please go ahead with your question."
+            self.session_history.append({"role": "user", "text": transcription})
+            self.session_history.append({"role": "model", "text": _reassure_msg})
+            self._record_context_ai_turn(transcription, _reassure_msg, "connection_reassurance", turn_id=turn_id)
+            metrics["response_id"] = response_id
+            metrics["source"] = "CONNECTION_REASSURANCE_FAST_PATH"
+            await self._speak(_reassure_msg, "connection_reassurance", metrics)
+            return
+
+        # ── Fast-Path Greeting Handling (never route greeting-only utterances to RAG/unavailable-records fallback) ──
+        if not should_route_booking and not self.booking_session.is_active():
+            _fast_greet = ai_service._fast_rule_response(
+                transcription,
+                intent=intent_name,
+                organization_id=self.organization_id,
+                is_ongoing=bool(self.session_history),
+                booking_session=self.booking_session,
+                conversation_language=self.current_lang,
+                session_history=self.session_history,
+            )
+            if isinstance(_fast_greet, str) and _fast_greet.strip():
+                self.session_history.append({"role": "user", "text": transcription})
+                self.session_history.append({"role": "model", "text": _fast_greet})
+                self._record_context_ai_turn(transcription, _fast_greet, "greeting", turn_id=turn_id)
+                metrics["response_id"] = response_id
+                metrics["source"] = "GREETING_FAST_PATH"
+                await self._speak(_fast_greet, "greeting", metrics)
                 return
 
         # ── Fast-Path Booking State Machine ────────────────────────
@@ -2886,6 +3947,7 @@ class SipCallSession:
                 self._messages.append({"role": "user", "text": transcription, "intent": intent_name})
                 self.session_history.append({"role": "user", "text": transcription})
                 self.session_history.append({"role": "model", "text": staff_response})
+                self._record_context_ai_turn(transcription, staff_response, intent_name, turn_id=turn_id)
                 asyncio.create_task(asyncio.to_thread(self._log_to_db, "user", transcription, intent_name))
                 metrics["response_id"] = response_id
                 metrics["ai_end"] = t_staff_1
@@ -2918,7 +3980,9 @@ class SipCallSession:
             "tell", "know", "detail", "details", "info", "information", "help", "consult",
             "consultation", "procedure", "package", "offer", "available", "can i", "do you",
             "company", "organization", "hospital", "clinic", "business", "name",
-            "recommend", "recommendation", "suggest", "suggestion", "suitable", "best"
+            "recommend", "recommendation", "suggest", "suggestion", "suitable", "best",
+            "software", "custom", "erp", "hrms", "crm", "product", "products",
+            "feature", "features", "demo", "address", "office", "located",
         ])
         dir_scope = "outbound" if getattr(self, "call_type", None) == CallType.OUTBOUND else "inbound"
         active_doc_for_rag = rag_service._resolve_active_document_id(
@@ -2958,6 +4022,11 @@ class SipCallSession:
         if is_rag_required:
             t_rag_0 = time.monotonic()
             metrics["rag_start"] = t_rag_0
+            logger.info(
+                f"[KB_RETRIEVAL_STARTED] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id}"
+            )
             rag_query = transcription
             cur_topic_val = getattr(self.booking_session, "current_topic", None) or getattr(self.booking_session, "booking_data", {}).get("current_topic")
             _recent_u_texts = " ".join([h.get("text", "").lower() for h in self.session_history if h.get("role") in ("user", "human")][-2:]) if self.session_history else ""
@@ -2978,6 +4047,8 @@ class SipCallSession:
                 ]
                 if any(w in txt_lower for w in elliptical_indicators) and cur_topic_val.lower() not in txt_lower:
                     rag_query = f"{cur_topic_val} {transcription}"
+            if rag_query == transcription and followup_info.get("is_followup") and followup_info.get("expanded_rag_query"):
+                rag_query = followup_info["expanded_rag_query"]
 
             try:
                 context = await asyncio.wait_for(
@@ -2992,7 +4063,7 @@ class SipCallSession:
                         call_id=self.call_sid,
                         utterance_id=metrics.get("utt_id")
                     ),
-                    timeout=3.5
+                    timeout=2.0
                 )
             except Exception as exc:
                 logger.warning(f"[RAG] Fallback to master context: {exc}")
@@ -3007,6 +4078,33 @@ class SipCallSession:
                 f"[RAG_CONTEXT] doc_id={active_doc_for_rag or 'none'} scope={dir_scope} "
                 f"chunks_retrieved={3 if context else 0} context_chars={len(context or '')}"
             )
+            logger.info(
+                f"[KB_RETRIEVAL_RESULTS] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id} chars={len(context or '')}"
+            )
+            logger.info(
+                f"[KB_RELEVANCE_VALIDATION] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id} relevant={bool(context)}"
+            )
+            logger.info(
+                f"[KB_CONTEXT_INJECTED] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id} injected={bool(context)}"
+            )
+            logger.info(
+                f"[LLM_PROMPT_SOURCE_VALIDATION] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} script_version={getattr(self, 'script_version', '1')} "
+                f"document_id={active_doc_for_rag or 'none'} response_id={response_id} source={ctx_source}"
+            )
+            if context:
+                _redacted_snip = re.sub(r'[\w\.\-]+@[\w\.\-]+', '[EMAIL]', context[:320])
+                _redacted_snip = re.sub(r'\b\+?\d[\d\s\-]{7,}\d\b', '[PHONE]', _redacted_snip)
+                logger.info(
+                    f"[RAG_SNIPPET_LOG] call_id={self.call_sid} doc_id={active_doc_for_rag} "
+                    f"snippet='{_redacted_snip.replace(chr(10), ' ')}'"
+                )
 
             t_rag_1 = time.monotonic()
             metrics["rag_end"] = t_rag_1
@@ -3056,6 +4154,18 @@ class SipCallSession:
             forbidden_count = sum(1 for f_term in forbidden_software if f_term in ctx_lower)
 
         logger.info(
+            f"[DYNAMIC_INTENT_DETECTED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} intent={intent_name} timestamp={time.time():.4f}"
+        )
+        logger.info(
+            f"[CONTEXT_RETRIEVAL_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} latency_ms={metrics.get('context_latency_ms', 0)} timestamp={time.time():.4f}"
+        )
+        logger.info(
+            f"[RAG_RETRIEVAL_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} rag_chars={len(context or '')} latency_ms={metrics.get('rag_latency_ms', 0)} timestamp={time.time():.4f}"
+        )
+        logger.info(
             f"\n[LLM_CONTEXT_VALIDATION]"
             f"\n  call_id={self.call_sid}"
             f"\n  active_script_id={self.active_script_id}"
@@ -3070,14 +4180,27 @@ class SipCallSession:
             t_llm_start = time.monotonic()
             metrics["llm_start"] = t_llm_start
 
-            # Capture all kwargs for the thread
+            # Capture all kwargs for the thread with full persistent conversation context
+            state_payload = self.booking_session.get_state_dict()
+            if conv_ctx is not None:
+                ctx_dict = conv_ctx.to_dict()
+                for k_ctx in (
+                    "active_topic", "previous_topic", "conversation_goal",
+                    "previous_customer_question", "last_user_message",
+                    "last_ai_response", "entities", "customer_requirements",
+                ):
+                    if ctx_dict.get(k_ctx) and not state_payload.get(k_ctx):
+                        state_payload[k_ctx] = ctx_dict[k_ctx]
+            if followup_info.get("is_followup") and followup_info.get("resolved_context"):
+                state_payload["resolved_followup_context"] = followup_info["resolved_context"]
+
             _gen_kwargs = dict(
                 text=transcription, context=context,
                 session_history=list(self.session_history),
                 intent=intent_name, emotion=emotion_name,
                 conversation_language=self.current_lang,
                 organization_id=self.organization_id,
-                conversation_state=self.booking_session.get_state_dict(),
+                conversation_state=state_payload,
                 outbound_script=getattr(self, "outbound_script", None),
                 call_direction="OUTBOUND" if self.call_type == CallType.OUTBOUND else "INBOUND",
             )
@@ -3094,37 +4217,44 @@ class SipCallSession:
                 "no.", "sr.", "jr.", "dept.", "approx.", "o.", "a.m.", "p.m.", "am.", "pm."
             }
 
+            import threading
+            _stream_lock = threading.Lock()
+            _stream_state = {
+                "first_raw_token_time": None,
+                "last_raw_token_time": 0.0,
+                "raw_token_count": 0,
+                "raw_buffer": "",
+                "provider_error": None,
+                "stream_done": False,
+            }
+
             def _stream_llm_sentences(**kw):
-                """Worker thread: stream tokens → extract safe complete sentences → enqueue."""
+                """Worker thread: stream tokens -> track raw token arrival -> extract complete sentences -> enqueue."""
                 import re as _re
                 buffer = ""
+                first_sent_emitted = False
                 try:
                     for tok in ai_service.generate_response_stream(**kw):
                         if self.ended or self._barge_in_event.is_set() or stream_abort.is_set():
                             return
                         if loop.is_closed():
                             return
-                        buffer += tok
+                        if tok:
+                            now_tok = time.monotonic()
+                            with _stream_lock:
+                                if _stream_state["first_raw_token_time"] is None:
+                                    _stream_state["first_raw_token_time"] = now_tok
+                                _stream_state["last_raw_token_time"] = now_tok
+                                _stream_state["raw_token_count"] += 1
+                            buffer += tok
+                            with _stream_lock:
+                                _stream_state["raw_buffer"] = buffer
+                        else:
+                            continue
 
-                        # Find sentence punctuation [.!?] followed by whitespace or end
-                        delims = list(_re.finditer(r'([.!?]+)(?:\s+|$)', buffer))
+                        # Find sentence punctuation [.!?।] followed by whitespace or end (preserves decimals, emails, abbreviations)
+                        delims = list(_re.finditer(r'([.!?।]+)(?:\s+|$)', buffer))
                         if not delims:
-                            # If first unbroken clause grows long (>120 chars), flush at a comma clause boundary
-                            # so first-audio TTS starts promptly without waiting for the entire sentence.
-                            if len(buffer) >= 120:
-                                clause_m = _re.search(r'[,;:]\s+', buffer[50:])
-                                if clause_m:
-                                    cut_at = 50 + clause_m.end()
-                                    clause_cand = buffer[:cut_at].strip()
-                                    if len(clause_cand.split()) >= 8 and "@" not in clause_cand.split()[-1]:
-                                        if not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
-                                            try:
-                                                clean_c = clean_markdown_for_voice(clause_cand)
-                                                if clean_c:
-                                                    loop.call_soon_threadsafe(sentence_queue.put_nowait, clean_c)
-                                                    buffer = buffer[cut_at:].lstrip()
-                                            except RuntimeError:
-                                                return
                             continue
 
                         last_end = 0
@@ -3138,12 +4268,16 @@ class SipCallSession:
                                 continue
 
                             full_s = (accum + " " + cand).strip() if accum else cand
-                            if len(full_s.split()) >= 3 and len(full_s) >= 15:
+                            # Flush any complete speakable sentence immediately on punctuation without arbitrary 20/55-char delay
+                            is_bare_list_num = bool(_re.fullmatch(r'\d+\.', full_s.strip()))
+                            has_speakable_text = bool(_re.search(r'[a-zA-Z0-9\u0900-\u0CFF]', full_s))
+                            if not is_bare_list_num and has_speakable_text:
                                 if not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
                                     try:
                                         clean_s = clean_markdown_for_voice(full_s)
                                         if clean_s:
                                             loop.call_soon_threadsafe(sentence_queue.put_nowait, clean_s)
+                                            first_sent_emitted = True
                                     except RuntimeError:
                                         return
                                 accum = ""
@@ -3154,55 +4288,138 @@ class SipCallSession:
 
                         buffer = (accum + " " + buffer[last_end:]).strip() if accum else buffer[last_end:]
 
-                    # Stream finished: check residual buffer (preserve short closing phrases >= 2 words, skip isolated filler words)
+                    # Stream finished: flush ANY valid residual speech (even short 1-word final sentences like "Sure!" or "Yes.")
                     if buffer.strip() and not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
                         cand_final = clean_markdown_for_voice(buffer.strip())
-                        if cand_final and len(cand_final.split()) >= 2 and len(cand_final) >= 6:
+                        if cand_final and _re.search(r'[a-zA-Z0-9\u0900-\u0CFF]', cand_final):
                             try:
                                 loop.call_soon_threadsafe(sentence_queue.put_nowait, cand_final)
                             except RuntimeError:
                                 return
                 except Exception as _e:
+                    with _stream_lock:
+                        _stream_state["provider_error"] = str(_e)
                     logger.warning(f"[LLM_THREAD] Stream error: {_e}")
                 finally:
+                    with _stream_lock:
+                        _stream_state["stream_done"] = True
                     if not loop.is_closed() and loop.is_running() and not stream_abort.is_set():
                         try:
                             loop.call_soon_threadsafe(sentence_queue.put_nowait, None)
                         except RuntimeError:
                             pass
 
-            import threading
             threading.Thread(target=_stream_llm_sentences, kwargs=_gen_kwargs, daemon=True).start()
 
             first_token_recorded = False
             full_response_parts = []
             sentence_index = 0
+            self._llm_stream_wait_started = time.monotonic()
 
             while True:
-                sentence = await sentence_queue.get()
+                if self._is_turn_stale(turn_id) or self._barge_in_event.is_set() or stream_abort.is_set():
+                    stream_abort.set()
+                    logger.info(
+                        f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                        f"active_turn_id={self._active_turn_id} response_id={response_id} stage=llm_stream_wait"
+                    )
+                    break
+                with _stream_lock:
+                    _raw_first_ts = _stream_state["first_raw_token_time"]
+                    _raw_last_ts = _stream_state["last_raw_token_time"]
+                    _raw_cnt = _stream_state["raw_token_count"]
+                    _raw_done = _stream_state["stream_done"]
+                if _raw_first_ts is not None and not first_token_recorded:
+                    self._llm_stream_wait_started = 0.0
+                    metrics["llm_first_token"] = _raw_first_ts
+                    metrics["llm_latency_ms"] = round((_raw_first_ts - t_llm_start) * 1000)
+                    metrics["llm_first_token_ms"] = metrics["llm_latency_ms"]
+                    first_token_recorded = True
+                    logger.info(
+                        f"[LLM_FIRST_TOKEN] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"turn_id={turn_id} latency_ms={metrics['llm_latency_ms']} timestamp={time.time():.4f}"
+                    )
+                try:
+                    sentence = await asyncio.wait_for(sentence_queue.get(), timeout=0.15)
+                except asyncio.TimeoutError:
+                    now_wait = time.monotonic()
+                    with _stream_lock:
+                        _raw_first_ts = _stream_state["first_raw_token_time"]
+                        _raw_last_ts = _stream_state["last_raw_token_time"]
+                        _raw_cnt = _stream_state["raw_token_count"]
+                        _raw_done = _stream_state["stream_done"]
+                        _raw_buf = _stream_state["raw_buffer"]
+                    if _raw_first_ts is not None and not first_token_recorded:
+                        self._llm_stream_wait_started = 0.0
+                        metrics["llm_first_token"] = _raw_first_ts
+                        metrics["llm_latency_ms"] = round((_raw_first_ts - t_llm_start) * 1000)
+                        metrics["llm_first_token_ms"] = metrics["llm_latency_ms"]
+                        first_token_recorded = True
+                        logger.info(
+                            f"[LLM_FIRST_TOKEN] call_id={self.call_sid} utterance_id={utt_id} "
+                            f"turn_id={turn_id} latency_ms={metrics['llm_latency_ms']} timestamp={time.time():.4f}"
+                        )
+                    # Only trigger first-token timeout if ZERO tokens have arrived from the provider
+                    if _raw_first_ts is None and (now_wait - t_llm_start) >= 4.5:
+                        stream_abort.set()
+                        logger.warning(
+                            f"[LLM_FIRST_TOKEN_TIMEOUT] call_id={self.call_sid} turn_id={turn_id} "
+                            f"elapsed_ms={round((now_wait - t_llm_start) * 1000)} raw_tokens=0 triggering_fallback=True"
+                        )
+                        break
+                    # If tokens already started arriving, NEVER fire first-token timeout; detect genuine stream stall (>=4.0s no new token)
+                    if _raw_first_ts is not None and not _raw_done and _raw_last_ts > 0 and (now_wait - _raw_last_ts) >= 4.0:
+                        stream_abort.set()
+                        logger.warning(
+                            f"[LLM_STREAM_STALLED] call_id={self.call_sid} turn_id={turn_id} "
+                            f"raw_tokens={_raw_cnt} stall_ms={round((now_wait - _raw_last_ts) * 1000)} "
+                            f"accum_chars={len(_raw_buf)}"
+                        )
+                        # Preserve only complete sentences from stalled buffer; never speak an incomplete trailing fragment
+                        _stall_delims = list(re.finditer(r'([.!?]+)(?:\s+|$)', _raw_buf or ""))
+                        if _stall_delims:
+                            _complete_prefix = clean_markdown_for_voice(_raw_buf[:_stall_delims[-1].end()].strip())
+                            if _complete_prefix and _complete_prefix not in full_response_parts:
+                                full_response_parts.append(_complete_prefix)
+                                await self._speak(_complete_prefix, intent_name, {
+                                    "is_chunk": True, "pipelined_stream": True, "chunk_idx": sentence_index,
+                                    "response_id": response_id, "turn_id": turn_id, "utt_id": utt_id,
+                                })
+                                sentence_index += 1
+                        break
+                    continue
                 if sentence is None:
                     break
 
                 if not first_token_recorded:
                     t_token = time.monotonic()
+                    self._llm_stream_wait_started = 0.0
                     metrics["llm_first_token"] = t_token
                     metrics["llm_latency_ms"]  = round((t_token - t_llm_start) * 1000)
                     metrics["llm_first_token_ms"] = metrics["llm_latency_ms"]
                     first_token_recorded = True
+                    logger.info(
+                        f"[LLM_FIRST_TOKEN] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"turn_id={turn_id} latency_ms={metrics['llm_latency_ms']} timestamp={time.time():.4f}"
+                    )
+
+                if self._is_turn_stale(turn_id) or self._barge_in_event.is_set() or stream_abort.is_set():
+                    stream_abort.set()
+                    logger.info(
+                        f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                        f"active_turn_id={self._active_turn_id} response_id={response_id} stage=llm_sentence"
+                    )
+                    break
 
                 full_response_parts.append(sentence)
 
-                if self.ended or self._barge_in_event.is_set() or stream_abort.is_set():
-                    logger.info(f"[LLM] Call ended or barge-in — aborting stream")
-                    break
-
                 # ── Speak each sentence as it arrives (pipelined sentence-streaming TTS) ──
-                # Keep utt_id, response_id and speech endpoints in sent_metrics across all chunks
                 sent_metrics = {
                     "is_chunk": True,
                     "pipelined_stream": True,
                     "chunk_idx": sentence_index,
                     "response_id": response_id,
+                    "turn_id": turn_id,
                     "utt_id": utt_id,
                     "speech_end_monotonic": metrics.get("speech_end_monotonic"),
                     "t_speech_endpoint": metrics.get("t_speech_endpoint"),
@@ -3215,52 +4432,131 @@ class SipCallSession:
                     "audio_duration_s": metrics.get("audio_duration_s", 1.0),
                 }
                 if sentence_index == 0:
+                    metrics["t_first_sentence"] = time.monotonic()
                     for k, v in metrics.items():
                         if k not in sent_metrics:
                             sent_metrics[k] = v
+                    logger.info(
+                        f"[TTS_FIRST_SENTENCE_READY] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"turn_id={turn_id} sentence_chars={len(sentence)} "
+                        f"llm_first_sentence_ms={metrics.get('llm_latency_ms', 0)}"
+                    )
+                    logger.info(
+                        f"[LLM_FIRST_SENTENCE] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"turn_id={turn_id} chars={len(sentence)} timestamp={time.time():.4f}"
+                    )
                 sentence_index += 1
                 await self._speak(sentence, intent_name, sent_metrics)
+                if sentence_index == 1:
+                    for k_copy in ("tts_start", "tts_first_audio", "tts_first_audio_ms", "tts_latency_ms", "rtp_enqueue_ms", "rtp_tx_start", "total_customer_to_speech_ms"):
+                        if k_copy in sent_metrics:
+                            metrics[k_copy] = sent_metrics[k_copy]
+                if "actual_playback_ms" in sent_metrics:
+                    metrics["actual_playback_ms"] = int(metrics.get("actual_playback_ms", 0) or 0) + int(sent_metrics.get("actual_playback_ms", 0) or 0)
 
-                if self.ended or self._barge_in_event.is_set() or stream_abort.is_set():
+                if self._is_turn_stale(turn_id) or self._barge_in_event.is_set() or stream_abort.is_set():
+                    stream_abort.set()
                     break
+
+            self._llm_stream_wait_started = 0.0
+            metrics["llm_stream_end"] = time.monotonic()
+            metrics["llm_total_ms"] = round((metrics["llm_stream_end"] - t_llm_start) * 1000)
+            if not full_response_parts and not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
+                fb_reply = ""
+                if context and hasattr(ai_service, "generate_response"):
+                    try:
+                        cand_fb = await asyncio.to_thread(
+                            ai_service.generate_response,
+                            transcription, context, self.session_history[-4:], intent_name,
+                            "neutral", self.current_lang, self.organization_id, state_payload,
+                        )
+                        if cand_fb and "I'm here! How can I help" not in cand_fb:
+                            fb_reply = cand_fb.strip()
+                    except Exception:
+                        fb_reply = ""
+                if not fb_reply:
+                    if self.current_lang == "ta":
+                        fb_reply = "மன்னிக்கவும், தகவல் எடுப்பதில் சிறிய தாமதம் ஏற்பட்டுள்ளது. மீண்டும் ஒருமுறை கேட்க முடியுமா?"
+                    elif self.current_lang == "hi":
+                        fb_reply = "Maaf kijiye, jaankari laane me thodi deri ho rahi hai. Kripya apna sawaal dobara batayein?"
+                    else:
+                        fb_reply = "I'm having a brief delay retrieving that information. Could you please repeat your question?"
+                full_response_parts.append(fb_reply)
+                await self._speak(fb_reply, intent_name, metrics)
 
             # Await remaining playback for all pipelined chunks seamlessly
             remaining_wait = max(0.0, getattr(self, "_ai_speaking_until", 0.0) - time.monotonic())
-            if remaining_wait > 0.05 and not self.ended and not self._barge_in_event.is_set():
+            if remaining_wait > 0.05 and not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
                 try:
                     await asyncio.wait_for(self._barge_in_event.wait(), timeout=remaining_wait)
                     if self.ended:
                         logger.info(f"[CALL_ENDED] Call {self.call_sid} ended during playback")
                     else:
-                        logger.info(f"[PLAYBACK_INTERRUPTED] Customer spoke during playback remaining_s={remaining_wait:.2f}")
-                        if self.audio_clear_callback and not self.ended:
-                            self.audio_clear_callback()
+                        logger.info(f"[PLAYBACK_INTERRUPTED] Customer spoke during playback remaining_s={remaining_wait:.2f} turn_id={turn_id}")
+                        if not self._is_turn_stale(turn_id):
+                            self._clear_rtp_queue_for_turn(expected_turn_id=turn_id, reason="pipelined_playback_interrupted")
                 except asyncio.TimeoutError:
-                    self._flush_rtp_tail()
-                    logger.info(f"[PLAYBACK_COMPLETED] call_id={self.call_sid} response_id={response_id} monotonic={time.monotonic():.4f}")
+                    if not self._is_turn_stale(turn_id):
+                        # Ensure remaining queued RTP packets drain before marking playback completed
+                        pycall_d = getattr(self, "pyvoip_call", None)
+                        pmout_d = pycall_d.RTPClients[0].pmout if (pycall_d and hasattr(pycall_d, "RTPClients") and pycall_d.RTPClients) else None
+                        extra_q = getattr(pmout_d, "queue_depth_bytes", 0) if pmout_d is not None else 0
+                        if isinstance(extra_q, (int, float)) and extra_q >= 160:
+                            try:
+                                await asyncio.wait_for(self._barge_in_event.wait(), timeout=min(15.0, extra_q / 8000.0))
+                            except asyncio.TimeoutError:
+                                pass
+                        if not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
+                            self._flush_rtp_tail()
+                            self._set_turn_state(turn_id, "COMPLETED", reason="pipelined_playback_completed")
+                            logger.info(
+                                f"[PLAYBACK_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+                                f"turn_id={turn_id} response_id={response_id} timestamp={time.time():.4f} monotonic={time.monotonic():.4f}"
+                            )
 
-            self._ai_speaking = False
-            self._last_ai_speak_end_time = time.monotonic()
-            self._ai_speaking_until = 0.0
+            if not self._is_turn_stale(turn_id):
+                self._set_turn_state(turn_id, "COMPLETED", reason="pipeline_finished")
+                self._ai_speaking = False
+                self._last_ai_speak_end_time = time.monotonic()
+                self._ai_speaking_until = 0.0
 
             full_response = " ".join(full_response_parts).strip()
             metrics["ai_end"]        = time.monotonic()
+            if "llm_total_ms" not in metrics:
+                metrics["llm_total_ms"] = round((metrics["ai_end"] - t_llm_start) * 1000)
             metrics["ai_latency_ms"] = round((metrics["ai_end"] - t_ai_start) * 1000)
             metrics["rag_used"]      = bool(context and len(context) > 0)
+            logger.info(
+                f"[AI_RESPONSE_SOURCE] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id} source={metrics.get('source', 'CONVERSATION')}"
+            )
+            logger.info(
+                f"[KB_GROUNDED_RESPONSE_VALIDATION] call_id={self.call_sid} organization_id={self.organization_id} "
+                f"script_id={self.active_script_id or 'none'} document_id={active_doc_for_rag or 'none'} "
+                f"response_id={response_id} validated={bool(full_response)}"
+            )
 
-            # Fallback if empty and no barge-in occurred (Requirement 12: Maintain active language)
-            if not full_response and not self._barge_in_event.is_set() and not self.ended:
+            # Context-preserving fallback if empty and turn was NOT interrupted/superseded
+            if not full_response and not self._barge_in_event.is_set() and not self._is_turn_stale(turn_id):
                 org_name = rag_service.get_organization_name(self.organization_id)
+                active_topic_fb = (conv_ctx.active_topic if conv_ctx else None) or getattr(self.booking_session, "current_topic", None)
                 if self.current_lang != "en":
-                    full_response = language_service.get_language_fallback_prompt(self.current_lang, org_name)
-                elif getattr(self.booking_session, "greeting_sent", False):
-                    full_response = "I'm sorry, I didn't quite catch that. How can I help you today?"
+                    if active_topic_fb:
+                        full_response = f"நாம {active_topic_fb} பத்தி பேசிட்டு இருந்தோம். உங்களுக்கு வேற என்ன details வேணும்னு சொல்லுங்க?"
+                    else:
+                        full_response = language_service.get_language_fallback_prompt(self.current_lang, org_name)
+                elif active_topic_fb:
+                    full_response = f"We were discussing {active_topic_fb}. Could you share a bit more about what you'd like to know next?"
+                elif getattr(self.booking_session, "greeting_sent", False) or self.session_history:
+                    full_response = "I'm sorry, I didn't quite catch that. Could you repeat your last question?"
                 elif org_name:
                     full_response = f"Thank you for contacting {org_name}. How may I assist you today?"
                 else:
                     full_response = "Thank you for contacting us. How may I assist you today?"
                 fallback_metrics = dict(metrics)
                 fallback_metrics["response_id"] = response_id
+                fallback_metrics["turn_id"] = turn_id
                 fallback_metrics["is_chunk"] = False
                 await self._speak(full_response, intent_name, fallback_metrics)
 
@@ -3273,8 +4569,10 @@ class SipCallSession:
             )
 
             if not full_response:
-                logger.warning(f"[LLM] Empty response for: '{transcription[:60]}'")
-                self.session_history.append({"role": "model", "text": ""})
+                if self._barge_in_event.is_set() or self._is_turn_stale(turn_id):
+                    logger.info(f"[LLM] Response interrupted before delivery: turn_id={turn_id}")
+                else:
+                    logger.warning(f"[LLM] Empty response for: '{transcription[:60]}'")
             else:
                 logger.info(
                     f"\n[CONVERSATION_TURN]"
@@ -3294,7 +4592,7 @@ class SipCallSession:
                 )
                 logger.info(
                     f"[AI_RESPONSE_GENERATED] call_id={self.call_sid} utterance_id={utt_id} "
-                    f"response_id={response_id} language={self.current_lang} text='{full_response}'"
+                    f"turn_id={turn_id} response_id={response_id} language={self.current_lang} text='{full_response}'"
                 )
                 detected_out_lang = language_service.detect_spoken_language(
                     full_response, current_lang=getattr(self, 'preferred_response_language', self.current_lang)
@@ -3320,7 +4618,15 @@ class SipCallSession:
                         self.booking_session.state = BookingState.COLLECTING_PATIENT_NAME
                 try:
                     from src.services.context_service import context_service
-                    context_service.process_ai_turn(call_id=self.call_sid, response_text=full_response, session=self.booking_session)
+                    context_service.process_ai_turn(
+                        call_id=self.call_sid,
+                        response_text=full_response,
+                        session=self.booking_session,
+                        turn_id=turn_id,
+                        customer_transcript=transcription,
+                        intent=intent_name,
+                        organization_id=self.organization_id or 1,
+                    )
                 except Exception as _ce:
                     logger.warning(f"[CONTEXT] process_ai_turn error: {_ce}")
 
@@ -3352,23 +4658,87 @@ class SipCallSession:
                 except Exception as _em_err:
                     logger.debug(f"[FINAL_AI_EMIT_ERR] {_em_err}")
 
-            # Emit pipeline_latency event via Socket.IO for live frontend telemetry
+            # Emit pipeline_latency event via Socket.IO and structured [RESPONSE_LATENCY_BREAKDOWN]
             try:
                 from src.sockets.socket_manager import sio
                 stt_lat = metrics.get("stt_latency_ms", 0)
+                ctx_lat = metrics.get("context_latency_ms", 0)
                 rag_lat = metrics.get("rag_latency_ms", 0)
-                llm_lat = metrics.get("llm_latency_ms", 0)
-                tts_lat = metrics.get("tts_latency_ms", 0)
-                tot_cust_to_ai = metrics.get("total_customer_to_speech_ms", round((time.monotonic() - t_ai_start) * 1000))
+                llm_first_lat = metrics.get("llm_first_token_ms", metrics.get("llm_latency_ms", 0))
+                llm_tot_lat = metrics.get("llm_total_ms", round((time.monotonic() - t_llm_start) * 1000))
+                tts_lat = metrics.get("tts_first_audio_ms", metrics.get("tts_latency_ms", 0))
+                rtp_enq_lat = metrics.get("rtp_enqueue_ms", 0)
+                actual_pb_lat = metrics.get("actual_playback_ms", 0)
+                tot_cust_to_ai = metrics.get("total_customer_to_speech_ms")
+                if tot_cust_to_ai is None:
+                    _t_ep = metrics.get("t_speech_endpoint") or metrics.get("speech_end_monotonic") or metrics.get("t_stt_final") or t_ai_start
+                    _t_rtp = metrics.get("rtp_tx_start") or metrics.get("tts_first_audio") or time.monotonic()
+                    tot_cust_to_ai = max(1, round((_t_rtp - _t_ep) * 1000))
+
+                _t_ep_m = metrics.get("t_speech_endpoint") or metrics.get("speech_end_monotonic") or t_ai_start
+                _t_stt_m = metrics.get("t_stt_final") or t_ai_start
+                _t_disp_m = metrics.get("t_dispatch") or t_ai_start
+                _t_llm_ft_m = metrics.get("llm_first_token") or t_llm_start
+                _t_first_sent_m = metrics.get("t_first_sentence") or _t_llm_ft_m
+                _t_tts_req_m = metrics.get("tts_start") or _t_first_sent_m
+                _t_tts_fa_m = metrics.get("tts_first_audio") or _t_tts_req_m
+                _t_first_rtp_m = metrics.get("rtp_tx_start") or _t_tts_fa_m
+                _py_q = getattr(self, "pyvoip_call", None)
+                _pm_q = _py_q.RTPClients[0].pmout if (_py_q and hasattr(_py_q, "RTPClients") and _py_q.RTPClients) else None
+                _q_ms = (getattr(_pm_q, "queue_depth_packets", 0) or 0) * 20 if _pm_q is not None else 0
+
+                _barge_det_ms = int(metrics.get("barge_in_detection_ms", 0) or 0)
+                _old_cancel_ms = int(metrics.get("old_turn_cancel_ms", 0) or 0)
+                _speech_to_stt_ms = max(0, round((_t_stt_m - _t_ep_m) * 1000))
+                _stt_to_disp_ms = max(0, round((_t_disp_m - _t_stt_m) * 1000))
+                _llm_ft_to_sent_ms = max(0, round((_t_first_sent_m - _t_llm_ft_m) * 1000))
+                _sent_to_tts_ms = max(0, round((_t_tts_req_m - _t_first_sent_m) * 1000))
+                _audio_to_rtp_ms = max(0, round((_t_first_rtp_m - _t_tts_fa_m) * 1000))
+
+                _is_cancelled = self._is_turn_stale(turn_id) or self._barge_in_event.is_set()
+                _unreached = "CANCELLED" if _is_cancelled else "NOT_REACHED"
+                _llm_ft_val = llm_first_lat if metrics.get("llm_first_token") is not None else _unreached
+                _llm_ft_to_sent_val = max(0, round((_t_first_sent_m - _t_llm_ft_m) * 1000)) if metrics.get("t_first_sentence") is not None else _unreached
+                _sent_to_tts_val = max(0, round((_t_tts_req_m - _t_first_sent_m) * 1000)) if metrics.get("tts_start") is not None else _unreached
+                _tts_fa_val = tts_lat if metrics.get("tts_first_audio") is not None else _unreached
+                _audio_to_rtp_val = max(0, round((_t_first_rtp_m - _t_tts_fa_m) * 1000)) if metrics.get("rtp_tx_start") is not None else _unreached
+
+                logger.info(
+                    f"[VOICE_LATENCY_TRACE] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} response_id={response_id} "
+                    f"speech_end_to_stt_final_ms={_speech_to_stt_ms} "
+                    f"stt_final_to_ai_dispatch_ms={_stt_to_disp_ms} "
+                    f"context_retrieval_ms={ctx_lat} rag_retrieval_ms={rag_lat} "
+                    f"llm_request_to_first_token_ms={_llm_ft_val} "
+                    f"llm_first_token_to_first_sentence_ms={_llm_ft_to_sent_val} "
+                    f"llm_total_generation_ms={llm_tot_lat} "
+                    f"first_sentence_to_tts_request_ms={_sent_to_tts_val} "
+                    f"tts_request_to_first_audio_ms={_tts_fa_val} "
+                    f"first_audio_to_first_rtp_ms={_audio_to_rtp_val} "
+                    f"speech_end_to_first_rtp_ms={tot_cust_to_ai} "
+                    f"actual_playback_ms={actual_pb_lat} rtp_queue_duration_ms={_q_ms} "
+                    f"barge_in_detection_ms={_barge_det_ms} old_turn_cancel_ms={_old_cancel_ms}"
+                )
+
+                logger.info(
+                    f"[RESPONSE_LATENCY_BREAKDOWN] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} "
+                    f"stt={stt_lat}ms context={ctx_lat}ms rag={rag_lat}ms "
+                    f"llm_first_token={llm_first_lat}ms llm_total={llm_tot_lat}ms "
+                    f"tts_first_audio={tts_lat}ms rtp_enqueue={rtp_enq_lat}ms "
+                    f"actual_playback={actual_pb_lat}ms speech_end_to_first_audio={tot_cust_to_ai}ms"
+                )
 
                 latency_payload = {
                     "call_sid": self.call_sid,
                     "call_id": self.call_sid,
                     "utterance_id": utt_id,
                     "stt_latency_ms": stt_lat,
+                    "context_latency_ms": ctx_lat,
                     "rag_latency_ms": rag_lat,
-                    "llm_latency_ms": llm_lat,
+                    "llm_latency_ms": llm_first_lat,
+                    "llm_total_ms": llm_tot_lat,
                     "tts_latency_ms": tts_lat,
+                    "rtp_enqueue_ms": rtp_enq_lat,
+                    "actual_playback_ms": actual_pb_lat,
                     "total_latency_ms": tot_cust_to_ai,
                     "customer_stop_to_ai_speech_ms": tot_cust_to_ai,
                     "target_met": (tot_cust_to_ai <= 2000),
@@ -3378,20 +4748,29 @@ class SipCallSession:
             except Exception as _l_err:
                 logger.warning(f"[LATENCY_EMIT] {_l_err}")
 
-            # After full AI response: clear speaking state, ready for next customer turn
-            if not self.ended:
+            # After full AI response: clear speaking state only if this turn is still active
+            if not self.ended and not self._is_turn_stale(turn_id):
                 self._ai_speaking = False
                 self._last_ai_speak_end_time = time.monotonic()
                 await self._emit_status("listening")
+        except asyncio.CancelledError:
+            stream_abort.set()
+            logger.info(f"[LLM_TURN_CANCELLED] call_id={self.call_sid} turn_id={turn_id}")
+            raise
         except Exception as exc:
             logger.error(f"[LLM] {exc}")
-            if not self.ended:
-                await self._speak("I'm here to help. How can I assist you?", intent_name, metrics)
+            if not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
+                err_fb = "Could you please repeat that so I can continue helping you?"
+                if conv_ctx and conv_ctx.active_topic:
+                    err_fb = f"Sorry, could you repeat your question about {conv_ctx.active_topic}?"
+                await self._speak(err_fb, intent_name, metrics)
 
     # ── TTS + RTP TX ──────────────────────────────────────────────
 
-    def _flush_rtp_tail(self):
-        """Clean up any sub-frame (<160B) tail remaining after end-of-utterance playback."""
+    def _flush_rtp_tail(self, is_chunk: bool = False):
+        """Clean up any sub-frame (<160B) tail ONLY at end-of-utterance (never between pipelined chunks)."""
+        if is_chunk:
+            return
         pycall = getattr(self, "pyvoip_call", None)
         if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
             pmout = getattr(pycall.RTPClients[0], "pmout", None)
@@ -3408,11 +4787,21 @@ class SipCallSession:
         CODEC PATH (critical):
             TTS (WAV/MP3) -> PCM16 8kHz mono -> audioop.lin2ulaw -> PCMU u8 -> pyVoIP
         """
-        if not text or self.ended:
+        turn_id = metrics.get("turn_id") if metrics else None
+        if not text or self._is_turn_stale(turn_id):
+            if text and turn_id is not None and not self.ended:
+                logger.info(
+                    f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                    f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=speak_entry"
+                )
             return
 
         async with self._speak_lock:
-            if self.ended:
+            if self._is_turn_stale(turn_id):
+                logger.info(
+                    f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                    f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=after_speak_lock"
+                )
                 return
             is_already_pipelined = bool(metrics and metrics.get("pipelined_stream"))
             chunks = _split_tts_chunks(text) if not is_already_pipelined else [text]
@@ -3426,7 +4815,11 @@ class SipCallSession:
             next_prefetch_task = None
             try:
                 for idx, chunk in enumerate(chunks):
-                    if self.ended or self._barge_in_event.is_set():
+                    if self._is_turn_stale(turn_id) or self._barge_in_event.is_set():
+                        logger.info(
+                            f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                            f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=chunk_loop chunk_idx={idx}"
+                        )
                         break
                     prefetched_audio = None
                     if next_prefetch_task is not None:
@@ -3436,7 +4829,10 @@ class SipCallSession:
                             prefetched_audio = None
                         next_prefetch_task = None
 
-                    if idx + 1 < len(chunks) and not self.ended and not self._barge_in_event.is_set():
+                    if self._is_turn_stale(turn_id) or self._barge_in_event.is_set():
+                        break
+
+                    if idx + 1 < len(chunks) and not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
                         next_prefetch_task = asyncio.create_task(
                             tts_service.synthesize_speech_async(
                                 chunks[idx + 1],
@@ -3449,6 +4845,8 @@ class SipCallSession:
                     c_metrics["pipelined_stream"] = True
                     c_metrics["chunk_idx"] = idx
                     c_metrics["is_chunk"] = True
+                    if turn_id is not None:
+                        c_metrics["turn_id"] = turn_id
                     await self._speak_locked(chunk, intent, c_metrics, prefetched_audio=prefetched_audio)
                     if metrics is not None and idx == 0:
                         for k in ("tts_first_audio", "tts_latency_ms", "rtp_tx_start", "total_customer_to_speech_ms"):
@@ -3456,21 +4854,27 @@ class SipCallSession:
                                 metrics[k] = c_metrics[k]
 
                 remaining_wait = max(0.0, getattr(self, "_ai_speaking_until", 0.0) - time.monotonic())
-                if remaining_wait > 0.05 and not self.ended and not self._barge_in_event.is_set():
+                if remaining_wait > 0.05 and not self._is_turn_stale(turn_id) and not self._barge_in_event.is_set():
                     try:
                         await asyncio.wait_for(self._barge_in_event.wait(), timeout=remaining_wait)
-                        if not self.ended and self.audio_clear_callback:
-                            self.audio_clear_callback()
+                        if not self._is_turn_stale(turn_id):
+                            self._clear_rtp_queue_for_turn(expected_turn_id=turn_id, reason="speak_chunk_barge_in")
                     except asyncio.TimeoutError:
-                        self._flush_rtp_tail()
+                        if not self._is_turn_stale(turn_id):
+                            self._flush_rtp_tail()
             finally:
                 if next_prefetch_task is not None and not next_prefetch_task.done():
                     next_prefetch_task.cancel()
-                self._ai_speaking = False
-                self._last_ai_speak_end_time = time.monotonic()
-                self._ai_speaking_until = 0.0
-                if not self.ended:
-                    await self._emit_status("listening")
+                    try:
+                        await next_prefetch_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if not self._is_turn_stale(turn_id):
+                    self._ai_speaking = False
+                    self._last_ai_speak_end_time = time.monotonic()
+                    self._ai_speaking_until = 0.0
+                    if not self.ended:
+                        await self._emit_status("listening")
 
     async def _speak_locked(self, text: str, intent: str = "", metrics: Dict[str, Any] = None, prefetched_audio: Optional[bytes] = None):
         # Task 6 & Task 7: Response Domain Validation before TTS synthesis
@@ -3511,6 +4915,14 @@ class SipCallSession:
             except Exception as _reset_err:
                 logger.warning(f"[DEEPGRAM_RESET_WARN] call_id={self.call_sid}: {_reset_err}")
 
+        turn_id = metrics.get("turn_id") if metrics else None
+        if self._is_turn_stale(turn_id):
+            logger.info(
+                f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=before_tts text='{text[:40]}'"
+            )
+            return
+
         # 2. Register AI text in recent speech history ring
         self._recent_ai_texts.append(text)
         try:
@@ -3524,29 +4936,110 @@ class SipCallSession:
             if metrics and "tts_start" not in metrics:
                 metrics["tts_start"] = time.monotonic()
 
+            streamed_chunks_count = 0
+            stream_utt_id = (metrics.get("utt_id") if metrics else None) or getattr(self, "_current_active_utt_id", None) or "utt_?"
+            stream_resp_id = (metrics.get("response_id") if metrics else None) or getattr(self, "_current_response_id", None) or "resp_?"
+            if metrics and metrics.get("response_id") and getattr(self, "_current_response_id", None) and metrics["response_id"] != self._current_response_id:
+                logger.warning(
+                    f"[ID_MISMATCH_DETECTED] call_id={self.call_sid} utterance_id={stream_utt_id} "
+                    f"turn_id={turn_id} metrics_response_id={metrics['response_id']} session_response_id={self._current_response_id} stage=before_tts"
+                )
+                self._current_response_id = stream_resp_id
+            self._set_turn_state(turn_id, "TTS_STREAMING", reason="tts_started")
             logger.info(
-                f"[TTS_STARTED] call_id={self.call_sid} text='{text[:60]}' "
+                f"[TTS_STARTED] call_id={self.call_sid} utterance_id={stream_utt_id} "
+                f"turn_id={turn_id} response_id={stream_resp_id} text='{text[:60]}' "
                 f"language={self.current_lang} voice_id={getattr(self, 'selected_tts_voice', None)}"
             )
 
             t0 = time.monotonic()
             actual_provider = getattr(self, "selected_tts_provider", "murf")
             actual_voice = getattr(self, "selected_tts_voice", "en-IN-isha")
+            is_subsequent_chunk = bool(metrics and metrics.get("is_chunk") and metrics.get("chunk_idx", 0) > 0)
+            cache_key = (turn_id, text.strip()) if turn_id is not None else None
+            cached_audio = self._synthesized_turn_chunks.get(cache_key) if cache_key is not None else None
+            self._is_lang_switch_turn = bool(intent in ("language_switch", "CHANGE_LANGUAGE"))
             if prefetched_audio and len(prefetched_audio) > 50:
                 audio_bytes = prefetched_audio
+            elif cached_audio and len(cached_audio) > 50:
+                audio_bytes = cached_audio
             else:
-                audio_bytes = await tts_service.synthesize_speech_async(text, language=self.current_lang, voice_id=getattr(self, 'selected_tts_voice', None))
+                cb_stream = getattr(self, "audio_send_callback", None)
+                pycall_stream = getattr(self, "pyvoip_call", None)
+                pmout_stream = pycall_stream.RTPClients[0].pmout if (pycall_stream and hasattr(pycall_stream, "RTPClients") and pycall_stream.RTPClients) else None
+
+                def _on_tts_chunk(ulaw_chunk: bytes):
+                    nonlocal streamed_chunks_count
+                    if not ulaw_chunk or self._is_turn_stale(turn_id) or (not bool(getattr(self, "_is_lang_switch_turn", False)) and self._barge_in_event.is_set()):
+                        return
+                    streamed_chunks_count += 1
+                    chunk_dur = len(ulaw_chunk) / 8000.0
+                    now_c = time.monotonic()
+                    self._ai_speaking = True
+                    self._ai_speaking_until = max(getattr(self, "_ai_speaking_until", 0.0), now_c + chunk_dur + 0.5)
+                    if streamed_chunks_count == 1 and metrics:
+                        if "tts_first_audio" not in metrics:
+                            metrics["tts_first_audio"] = now_c
+                            metrics["tts_first_audio_ms"] = round((now_c - t0) * 1000)
+                        if "rtp_tx_start" not in metrics:
+                            metrics["rtp_tx_start"] = now_c
+                            metrics["rtp_enqueue_ms"] = max(1, round((now_c - metrics["tts_first_audio"]) * 1000))
+                            _t_ep_c = metrics.get("t_speech_endpoint") or metrics.get("speech_end_monotonic") or metrics.get("t_stt_final")
+                            if _t_ep_c:
+                                metrics["total_customer_to_speech_ms"] = max(1, round((now_c - _t_ep_c) * 1000))
+                    if cb_stream:
+                        if pmout_stream is not None and turn_id is not None:
+                            if hasattr(pmout_stream, "set_active_turn"):
+                                pmout_stream.set_active_turn(turn_id)
+                            lock = getattr(pmout_stream, "_lock", None)
+                            if lock is not None:
+                                with lock:
+                                    pmout_stream._owner_turn_id = turn_id
+                            else:
+                                pmout_stream._owner_turn_id = turn_id
+                        cb_stream(ulaw_chunk)
+                        if streamed_chunks_count == 1:
+                            self._set_turn_state(turn_id, "RTP_QUEUED", reason="stream_first_chunk")
+                            self._set_turn_state(turn_id, "PLAYING", reason="rtp_first_packet")
+                            logger.info(
+                                f"[FIRST_RTP_PACKET_SENT] call_id={self.call_sid} turn_id={turn_id} "
+                                f"bytes={len(ulaw_chunk)} timestamp={time.time():.4f}"
+                            )
+                            logger.info(
+                                f"[RTP_FIRST_PACKET_SENT] call_id={self.call_sid} utterance_id={stream_utt_id} "
+                                f"turn_id={turn_id} response_id={stream_resp_id} bytes={len(ulaw_chunk)} timestamp={time.time():.4f}"
+                            )
+
+                if cb_stream and actual_provider == "murf":
+                    audio_bytes = await tts_service.synthesize_speech_async(
+                        text,
+                        language=self.current_lang,
+                        voice_id=getattr(self, 'selected_tts_voice', None),
+                        on_chunk=_on_tts_chunk,
+                    )
+                else:
+                    audio_bytes = await tts_service.synthesize_speech_async(
+                        text,
+                        language=self.current_lang,
+                        voice_id=getattr(self, 'selected_tts_voice', None),
+                    )
                 tts_meta = getattr(tts_service, "last_result", None)
                 if tts_meta and getattr(tts_meta, "actual_provider", None):
                     actual_provider = tts_meta.actual_provider
                     actual_voice = getattr(tts_meta, "voice_id", None) or actual_voice
+                if audio_bytes and cache_key is not None:
+                    if len(self._synthesized_turn_chunks) >= 30:
+                        self._synthesized_turn_chunks.pop(next(iter(self._synthesized_turn_chunks)), None)
+                    self._synthesized_turn_chunks[cache_key] = audio_bytes
             self.actual_tts_provider = actual_provider
             self.actual_tts_voice = actual_voice
             elapsed = time.monotonic() - t0
-            is_opening_greeting_early = bool(metrics and metrics.get("is_greeting"))
-            is_protected_turn = bool(intent in ("language_switch", "CHANGE_LANGUAGE", "ACTIVE_SCRIPT_GREETING") or is_opening_greeting_early)
-            if not is_protected_turn and (self.ended or self._barge_in_event.is_set()):
-                logger.info(f"[BARGE_IN] Dropping synthesized TTS audio because customer already spoke: '{text[:40]}'")
+            is_lang_switch_turn = bool(intent in ("language_switch", "CHANGE_LANGUAGE"))
+            if self._is_turn_stale(turn_id) or (not is_lang_switch_turn and self._barge_in_event.is_set()):
+                logger.info(
+                    f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                    f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=after_tts text='{text[:40]}'"
+                )
                 return
             if metrics and "tts_first_audio" not in metrics:
                 metrics["tts_first_audio"] = time.monotonic()
@@ -3579,6 +5072,12 @@ class SipCallSession:
                 self._last_ai_speak_end_time = time.monotonic()
                 return
             logger.info(f"[TTS] source=AI {len(audio_bytes)} bytes in {elapsed:.2f}s: '{text[:60]}'")
+            if not is_subsequent_chunk:
+                logger.info(
+                    f"[TTS_FIRST_AUDIO_READY] call_id={self.call_sid} utterance_id={ai_utt_id} "
+                    f"turn_id={turn_id} tts_first_audio_ms={round(elapsed * 1000)} "
+                    f"provider={actual_provider} voice_id={actual_voice} bytes={len(audio_bytes)}"
+                )
             logger.info(f"[TTS_GENERATION_STATUS] call_id={self.call_sid} utterance_id={utt_id} bytes={len(audio_bytes)} duration_ms={round(elapsed * 1000)} status=SUCCESS")
             logger.info(
                 f"[TTS_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
@@ -3610,8 +5109,9 @@ class SipCallSession:
             ts = datetime.now(timezone.utc).isoformat()
             try:
                 if len(audio_bytes) > 100:
-                    b64  = base64.b64encode(audio_bytes).decode("ascii")
-                    mime = "audio/wav" if audio_bytes[:4] == b"RIFF" else "audio/mpeg"
+                    from src.sockets.voice_socket import _encode_monitor_audio_for_browser
+                    mon_bytes, mime, _mon_codec, _mon_sr = _encode_monitor_audio_for_browser(audio_bytes)
+                    b64  = base64.b64encode(mon_bytes).decode("ascii")
                     payload_audio = {
                         "call_sid": self.call_sid,
                         "call_id": self.call_sid,
@@ -3689,33 +5189,39 @@ class SipCallSession:
             except Exception as _se:
                 logger.warning(f"[SOCKET_EMIT] {_se}")
 
-            # Phone - PCMU via RTP TX (paced 20ms frames to prevent VPS jitter/buffer overflow)
-            is_opening_greeting = bool(metrics and metrics.get("is_greeting"))
-            is_switch_or_greeting = bool(intent in ("language_switch", "CHANGE_LANGUAGE", "ACTIVE_SCRIPT_GREETING") or is_opening_greeting)
-            if is_switch_or_greeting:
+            # Phone - PCMU via RTP TX (paced 20ms frames; respect turn ownership & interruption)
+            is_lang_switch = bool(intent in ("language_switch", "CHANGE_LANGUAGE"))
+            if is_lang_switch and not self._is_turn_stale(turn_id):
                 self._barge_in_event.clear()
 
-            if self.audio_send_callback and (is_switch_or_greeting or not self._barge_in_event.is_set()):
+            if self.audio_send_callback and not self._is_turn_stale(turn_id) and (is_lang_switch or not self._barge_in_event.is_set()):
                 try:
                     tts_provider = (getattr(self, "actual_tts_provider", None) or getattr(self, "selected_tts_provider", "murf")).lower().strip()
                     pcmu_bytes, pcm16_audio = await asyncio.to_thread(convert_tts_to_pcmu_and_pcm16, audio_bytes, tts_provider)
-                    if pcmu_bytes and (is_switch_or_greeting or not self._barge_in_event.is_set()):
+                    if pcmu_bytes and not self._is_turn_stale(turn_id) and (is_lang_switch or not self._barge_in_event.is_set()):
                         audio_play_dur = len(pcmu_bytes) / 8000.0
                         now = time.monotonic()
                         # Playback window: AI is now physically speaking out to the caller
                         self._ai_speaking = True
-                        self._ai_speaking_until = now + audio_play_dur + 0.15
+                        if streamed_chunks_count == 0:
+                            self._ai_speaking_until = now + audio_play_dur + 0.15
+                        else:
+                            # Chunks were already streamed progressively; avoid double-counting elapsed duration
+                            pycall_s = getattr(self, "pyvoip_call", None)
+                            pmout_s = pycall_s.RTPClients[0].pmout if (pycall_s and hasattr(pycall_s, "RTPClients") and pycall_s.RTPClients) else None
+                            rem_q_s = (getattr(pmout_s, "queue_depth_bytes", 0) or 0) / 8000.0 if pmout_s is not None else audio_play_dur
+                            self._ai_speaking_until = max(getattr(self, "_ai_speaking_until", 0.0), now + rem_q_s + 0.10)
                         self._barge_in_event.clear()
                         await self._emit_status("speaking")
 
                         if metrics and "rtp_tx_start" not in metrics:
                             t_rtp_start = now
                             metrics["rtp_tx_start"] = t_rtp_start
-                            t_speech_endpoint = metrics.get("t_speech_endpoint", metrics.get("speech_end_monotonic", metrics.get("t_stt_final", now)))
-                            t_audio_rx = metrics.get("t_audio_rx", t_speech_endpoint - metrics.get("audio_duration_s", 1.0))
-                            t_stt_partial = metrics.get("t_stt_partial", t_audio_rx + 0.15)
-                            t_stt_final = metrics.get("t_stt_final", t_speech_endpoint)
-                            t_tts_done = metrics.get("tts_first_audio", now)
+                            t_speech_endpoint = metrics.get("t_speech_endpoint") or metrics.get("speech_end_monotonic") or metrics.get("t_stt_final") or now
+                            t_audio_rx = metrics.get("t_audio_rx") or (t_speech_endpoint - (metrics.get("audio_duration_s") or 1.0))
+                            t_stt_partial = metrics.get("t_stt_partial") or (t_audio_rx + 0.15)
+                            t_stt_final = metrics.get("t_stt_final") or t_speech_endpoint
+                            t_tts_done = metrics.get("tts_first_audio") or now
 
                             endpoint_dur = metrics.get("endpointing_ms", 300)
                             first_part = metrics.get("first_partial_ms", round((t_stt_partial - t_audio_rx) * 1000) if (t_stt_partial and t_audio_rx) else 150)
@@ -3727,6 +5233,8 @@ class SipCallSession:
                             rtp_ms     = max(1, round((t_rtp_start - t_tts_done) * 1000))
                             cust_to_ai = max(1, round((t_rtp_start - t_speech_endpoint) * 1000)) if t_speech_endpoint else 0
 
+                            metrics["rtp_enqueue_ms"] = rtp_ms
+                            metrics["tts_first_audio_ms"] = tts_ms
                             metrics["total_customer_to_speech_ms"] = cust_to_ai
 
                             logger.info(
@@ -3786,12 +5294,12 @@ class SipCallSession:
                                 f"\n  language={getattr(self, 'current_lang', 'en')}"
                                 f"\n  intent={intent}"
                                 f"\n  conversation_state={conv_state_str}"
-                                f"\n  speech_end_ts={metrics.get('speech_end_monotonic', 0):.4f}"
-                                f"\n  final_stt_ts={metrics.get('t_stt_final', 0):.4f}"
+                                f"\n  speech_end_ts={(metrics.get('speech_end_monotonic') or 0):.4f}"
+                                f"\n  final_stt_ts={(metrics.get('t_stt_final') or 0):.4f}"
                                 f"\n  intent_detection_dur_ms={intent_ms}"
-                                f"\n  context_retrieval_dur_ms={metrics.get('state_ms', 0)}"
+                                f"\n  context_retrieval_dur_ms={metrics.get('context_latency_ms') or metrics.get('state_ms', 0)}"
                                 f"\n  rag_retrieval_dur_ms={rag_ms}"
-                                f"\n  llm_first_token_ts={metrics.get('llm_first_token', 0):.4f}"
+                                f"\n  llm_first_token_ts={(metrics.get('llm_first_token') or 0):.4f}"
                                 f"\n  response_generation_dur_ms={llm_ms}"
                                 f"\n  tts_generation_dur_ms={tts_ms}"
                                 f"\n  playback_start_ts={t_rtp_start:.4f}"
@@ -3849,7 +5357,9 @@ class SipCallSession:
                             seq_start = getattr(rtp_client, "outSequence", 0)
                             seq_end = (seq_start + pkt_count) & 0xFFFF
 
-                        tx_result = "SUCCESS"
+                        tx_status = "ENQUEUED"
+                        dropped_cnt = 0
+                        send_errs = 0
                         pmout_ref = None
                         q_bytes_before = 0
                         if pycall and hasattr(pycall, "RTPClients") and pycall.RTPClients:
@@ -3858,14 +5368,40 @@ class SipCallSession:
                                 q_bytes_before = pmout_ref.queue_depth_bytes
 
                         cb = self.audio_send_callback
-                        if cb:
+                        if self._is_turn_stale(turn_id):
+                            tx_status = "DROPPED"
+                            dropped_cnt = pkt_count
+                            logger.info(
+                                f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                                f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=before_rtp_write"
+                            )
+                        elif streamed_chunks_count > 0:
+                            tx_status = "TRANSMITTING" if (pmout_ref and getattr(pmout_ref, "packets_sent", 0) > 0) else "ENQUEUED"
+                        elif cb:
                             try:
+                                if pmout_ref is not None and turn_id is not None and hasattr(pmout_ref, "set_active_turn"):
+                                    pmout_ref.set_active_turn(turn_id)
+                                    pmout_ref._owner_turn_id = turn_id
                                 cb(pcmu_bytes)
+                                tx_status = "ENQUEUED"
+                                self._set_turn_state(turn_id, "RTP_QUEUED", reason="batch_enqueued")
+                                self._set_turn_state(turn_id, "PLAYING", reason="rtp_first_packet")
+                                logger.info(
+                                    f"[FIRST_RTP_PACKET_SENT] call_id={self.call_sid} turn_id={turn_id} "
+                                    f"bytes={min(160, len(pcmu_bytes))} timestamp={time.time():.4f}"
+                                )
+                                logger.info(
+                                    f"[RTP_FIRST_PACKET_SENT] call_id={self.call_sid} utterance_id={utt_id} "
+                                    f"turn_id={turn_id} response_id={metrics.get('response_id') if metrics else getattr(self, '_current_response_id', 'resp_?')} "
+                                    f"bytes={min(160, len(pcmu_bytes))} timestamp={time.time():.4f}"
+                                )
                             except Exception as _cb_err:
-                                tx_result = f"FAILED: {_cb_err}"
-                                logger.warning(f"[RTP_TX] Callback write error: {_cb_err}")
+                                tx_status = "SEND_FAILED"
+                                send_errs += 1
+                                logger.warning(f"[RTP_TX_FAILED] call_id={self.call_sid} turn_id={turn_id} error={_cb_err}")
                         else:
-                            tx_result = "DROPPED: no audio_send_callback"
+                            tx_status = "DROPPED"
+                            dropped_cnt = pkt_count
 
                         # Structured Diagnostic Logs
                         chunk_idx = metrics.get("chunk_idx", 0) if metrics else 0
@@ -3873,29 +5409,65 @@ class SipCallSession:
                         resp_id = (metrics.get("response_id") if metrics else None) or getattr(self, "_current_response_id", "resp")
 
                         logger.info(f"[TTS_CHUNK_RECEIVED] call_id={self.call_sid} response_id={resp_id} chunk_idx={chunk_idx} bytes={len(audio_bytes)}")
-                        logger.info(f"[MP3_DECODE_COMPLETE] call_id={self.call_sid} response_id={resp_id} raw_pcm_bytes={len(pcm16_audio)}")
-                        logger.info(f"[PCM_SAMPLES_RECEIVED] call_id={self.call_sid} response_id={resp_id} samples={len(pcm16_audio)//2}")
-                        logger.info(f"[RESAMPLED_SAMPLES] call_id={self.call_sid} rate=8000 channels=1 samples={len(pcm16_audio)//2}")
+                        if len(pcmu_bytes) == len(audio_bytes):
+                            logger.info(f"[ULAW_PASSTHROUGH_COMPLETE] call_id={self.call_sid} response_id={resp_id} ulaw_bytes={len(pcmu_bytes)} pcm_bytes={len(pcm16_audio)}")
+                        else:
+                            logger.info(f"[MP3_DECODE_COMPLETE] call_id={self.call_sid} response_id={resp_id} raw_pcm_bytes={len(pcm16_audio)}")
+                            logger.info(f"[PCM_SAMPLES_RECEIVED] call_id={self.call_sid} response_id={resp_id} samples={len(pcm16_audio)//2}")
+                            logger.info(f"[RESAMPLED_SAMPLES] call_id={self.call_sid} rate=8000 channels=1 samples={len(pcm16_audio)//2}")
                         logger.info(f"[PCMU_BYTES_ENCODED] call_id={self.call_sid} response_id={resp_id} bytes={len(pcmu_bytes)} packets={pkt_count}")
 
-                        # Read true hardware transmit queue depth from authoritative RTP sender
+                        # Read true hardware transmit queue depth & telemetry from authoritative RTP sender
                         q_depth = max(0, round((getattr(self, "_ai_speaking_until", 0.0) - time.monotonic()) * 50))
                         q_bytes_after = len(pcmu_bytes)
+                        first_pkt_ts = None
+                        last_pkt_ts = None
+                        pkt_interval_ms = 20.0
                         if pmout_ref is not None:
-                            real_q = getattr(pmout_ref, "queue_depth_packets", None)
-                            if real_q is not None:
-                                q_depth = real_q
-                            real_qb = getattr(pmout_ref, "queue_depth_bytes", None)
-                            if real_qb is not None:
-                                q_bytes_after = real_qb
-                        if tx_result != "SUCCESS":
-                            logger.warning(f"[RTP_TX_DROP] call_id={self.call_sid} response_id={resp_id} result={tx_result} expected_bytes={len(pcmu_bytes)}")
+                            telem = pmout_ref.get_telemetry() if hasattr(pmout_ref, "get_telemetry") else {}
+                            if telem:
+                                q_depth = telem.get("queue_depth_packets", q_depth)
+                                q_bytes_after = telem.get("queue_depth_bytes", q_bytes_after)
+                                first_pkt_ts = telem.get("first_packet_sent_timestamp")
+                                last_pkt_ts = telem.get("last_packet_sent_timestamp")
+                                send_errs += int(telem.get("send_errors", 0) or 0)
+                                dropped_cnt += int(telem.get("dropped_packet_count", 0) or 0)
+                                pkt_interval_ms = telem.get("actual_packet_interval_ms", 20.0)
+                            else:
+                                real_q = getattr(pmout_ref, "queue_depth_packets", None)
+                                if real_q is not None:
+                                    q_depth = real_q
+                                real_qb = getattr(pmout_ref, "queue_depth_bytes", None)
+                                if real_qb is not None:
+                                    q_bytes_after = real_qb
+                        if tx_status == "DROPPED":
+                            logger.warning(
+                                f"[RTP_TX_DROP] call_id={self.call_sid} response_id={resp_id} turn_id={turn_id} "
+                                f"status={tx_status} dropped_packet_count={dropped_cnt} expected_bytes={len(pcmu_bytes)}"
+                            )
 
                         logger.info(
-                            f"[RTP_PACKET_ENQUEUED] call_id={self.call_sid} response_id={resp_id} "
-                            f"queued_bytes={len(pcmu_bytes)} packets={pkt_count} "
-                            f"queue_bytes_before={q_bytes_before} queue_bytes_after={q_bytes_after} "
-                            f"audio_queue_depth={q_depth} tx_result={tx_result}"
+                            f"[AUDIO_CHUNK_SEQUENCE] call_id={self.call_sid} utterance_id={utt_id} "
+                            f"turn_id={turn_id} response_id={resp_id} chunk_idx={chunk_idx} bytes={len(pcmu_bytes)} timestamp={time.time():.4f}"
+                        )
+                        logger.info(
+                            f"[RTP_QUEUE_DEPTH] call_id={self.call_sid} utterance_id={utt_id} "
+                            f"turn_id={turn_id} queue_depth_packets={q_depth} queue_bytes={q_bytes_after} timestamp={time.time():.4f}"
+                        )
+                        logger.info(
+                            f"[RTP_QUEUE_METRICS] call_id={self.call_sid} response_id={resp_id} turn_id={turn_id} "
+                            f"queue_depth_packets={q_depth} queue_duration_ms={q_depth * 20} "
+                            f"enqueue_timestamp={telem.get('enqueue_timestamp') if pmout_ref and hasattr(pmout_ref, 'get_telemetry') else None} "
+                            f"transmit_timestamp={last_pkt_ts} packet_sequence={seq_start} "
+                            f"queue_clear_reason={telem.get('queue_clear_reason', '') if pmout_ref and hasattr(pmout_ref, 'get_telemetry') else ''}"
+                        )
+                        logger.info(
+                            f"[RTP_PACKET_ENQUEUED] call_id={self.call_sid} response_id={resp_id} turn_id={turn_id} "
+                            f"status={tx_status} queued_bytes={len(pcmu_bytes)} packets={pkt_count} "
+                            f"queued_bytes_before={q_bytes_before} queued_bytes_after={q_bytes_after} "
+                            f"queue_depth_packets={q_depth} first_packet_sent_timestamp={first_pkt_ts} "
+                            f"last_packet_sent_timestamp={last_pkt_ts} send_errors={send_errs} "
+                            f"dropped_packet_count={dropped_cnt} actual_packet_interval={pkt_interval_ms}ms"
                         )
                         logger.info(f"[PLAYBACK_STARTED] call_id={self.call_sid} response_id={resp_id} duration_s={audio_play_dur:.2f} monotonic={time.monotonic():.4f}")
 
@@ -3903,59 +5475,90 @@ class SipCallSession:
                         if hasattr(self, "two_way_recorder") and pcm16_audio:
                             self.two_way_recorder.feed_ai_pcm16(pcm16_audio)
 
+                        if tx_status == "DROPPED" and self._is_turn_stale(turn_id):
+                            return
+
+                        if metrics is not None:
+                            metrics["actual_playback_ms"] = int(metrics.get("actual_playback_ms", 0) or 0) + max(1, round(audio_play_dur * 1000))
                         if is_pipelined:
-                            # Advance playback end window without blocking the sentence loop
+                            # Advance playback end window without double-counting streamed chunks
                             self._ai_speaking = True
-                            self._ai_speaking_until = max(getattr(self, "_ai_speaking_until", 0.0), time.monotonic()) + audio_play_dur
+                            if streamed_chunks_count == 0:
+                                self._ai_speaking_until = max(getattr(self, "_ai_speaking_until", 0.0), time.monotonic()) + audio_play_dur
                         else:
-                            # Standalone utterance playback wait
-                            if audio_play_dur > 0.05:
+                            # Standalone utterance playback wait: wait only for remaining queued audio when streamed
+                            wait_dur = (q_bytes_after / 8000.0) if (streamed_chunks_count > 0 and pmout_ref is not None) else audio_play_dur
+                            if wait_dur > 0.05:
                                 try:
-                                    await asyncio.wait_for(self._barge_in_event.wait(), timeout=audio_play_dur)
+                                    await asyncio.wait_for(self._barge_in_event.wait(), timeout=wait_dur)
                                     if self.ended:
                                         logger.info(f"[CALL_ENDED] Call {self.call_sid} ended during playback")
                                         return
-                                    logger.info(f"[PLAYBACK_INTERRUPTED] Customer spoke - interrupted playback sleep call_id={self.call_sid}")
+                                    logger.info(f"[PLAYBACK_INTERRUPTED] Customer spoke - interrupted playback sleep call_id={self.call_sid} turn_id={turn_id}")
                                     if hasattr(self, "two_way_recorder") and self.two_way_recorder:
                                         try:
                                             self.two_way_recorder.on_barge_in()
                                         except Exception:
                                             pass
-                                    if self.audio_clear_callback and not self.ended:
-                                        try:
-                                            self.audio_clear_callback()
-                                        except Exception:
-                                            pass
+                                    if not self._is_turn_stale(turn_id):
+                                        self._clear_rtp_queue_for_turn(expected_turn_id=turn_id, reason="standalone_playback_interrupted")
                                 except asyncio.TimeoutError:
+                                    if not self._is_turn_stale(turn_id):
+                                        self._flush_rtp_tail()
+                                        self._set_turn_state(turn_id, "COMPLETED", reason="standalone_playback_completed")
+                                        logger.info(
+                                            f"[PLAYBACK_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+                                            f"turn_id={turn_id} response_id={resp_id} timestamp={time.time():.4f} monotonic={time.monotonic():.4f}"
+                                        )
+                            else:
+                                if not self._is_turn_stale(turn_id):
                                     self._flush_rtp_tail()
-                                    logger.info(f"[PLAYBACK_COMPLETED] call_id={self.call_sid} response_id={resp_id} monotonic={time.monotonic():.4f}")
+                                    self._set_turn_state(turn_id, "COMPLETED", reason="standalone_playback_completed")
+                                    logger.info(
+                                        f"[PLAYBACK_COMPLETED] call_id={self.call_sid} utterance_id={utt_id} "
+                                        f"turn_id={turn_id} response_id={resp_id} timestamp={time.time():.4f} monotonic={time.monotonic():.4f}"
+                                    )
 
-                            self._ai_speaking = False
-                            self._last_ai_speak_end_time = time.monotonic()
-                            self._ai_speaking_until = time.monotonic() + 0.15
+                            if not self._is_turn_stale(turn_id):
+                                self._ai_speaking = False
+                                self._last_ai_speak_end_time = time.monotonic()
+                                self._ai_speaking_until = 0.0
 
-                    elif self._barge_in_event.is_set() and not is_switch_or_greeting:
-                        logger.info("[BARGE_IN] Customer spoke - dropping AI audio")
+                    elif (self._barge_in_event.is_set() or self._is_turn_stale(turn_id)) and not is_lang_switch:
+                        logger.info(f"[BARGE_IN] Dropping stale/interrupted AI audio turn_id={turn_id}")
                         if hasattr(self, "two_way_recorder") and self.two_way_recorder:
                             try:
                                 self.two_way_recorder.on_barge_in()
                             except Exception:
                                 pass
-                        self._ai_speaking = False
-                        self._last_ai_speak_end_time = time.monotonic()
+                        if not self._is_turn_stale(turn_id):
+                            self._ai_speaking = False
+                            self._last_ai_speak_end_time = time.monotonic()
+                        return
                 except Exception as e:
                     logger.warning(f"[RTP_TX] Send error: {e}")
-                    self._ai_speaking = False
-                    self._last_ai_speak_end_time = time.monotonic()
+                    if not self._is_turn_stale(turn_id):
+                        self._ai_speaking = False
+                        self._last_ai_speak_end_time = time.monotonic()
 
+        except asyncio.CancelledError:
+            logger.info(f"[TTS_TASK_CANCELLED] call_id={self.call_sid} turn_id={turn_id}")
+            raise
         except Exception as exc:
             logger.error(f"[TTS] Error: {exc}")
         finally:
-            if not (metrics and metrics.get("pipelined_stream")):
+            if not (metrics and metrics.get("pipelined_stream")) and not self._is_turn_stale(turn_id):
                 self._ai_speaking = False
                 self._last_ai_speak_end_time = time.monotonic()
                 if not self.ended:
                     await self._emit_status("listening")
+
+        if self._is_turn_stale(turn_id):
+            logger.info(
+                f"[STALE_RESPONSE_REJECTED] call_id={self.call_sid} turn_id={turn_id} "
+                f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=after_playback"
+            )
+            return
 
         utt_id = metrics.get("utt_id", "utt_?") if metrics else "utt_?"
         source_label = metrics.get("source") if metrics and metrics.get("source") else (
@@ -3974,7 +5577,14 @@ class SipCallSession:
 
         if not (self._messages and self._messages[-1].get("role") == "assistant" and self._messages[-1].get("text") == text):
             self._messages.append({"role": "assistant", "text": text})
-        asyncio.create_task(asyncio.to_thread(self._log_to_db, "assistant", text, intent))
+        _log_utt = metrics.get("utt_id", getattr(self, "_current_active_utt_id", "")) if metrics else getattr(self, "_current_active_utt_id", "")
+        _log_resp = metrics.get("response_id", getattr(self, "_current_response_id", "")) if metrics else getattr(self, "_current_response_id", "")
+        _log_turn = metrics.get("turn_id", getattr(self, "_active_turn_id", None)) if metrics else getattr(self, "_active_turn_id", None)
+        if self._messages and self._messages[-1].get("role") == "assistant" and self._messages[-1].get("text") == text:
+            self._messages[-1]["intent"] = intent
+            if _log_resp:
+                self._messages[-1]["response_id"] = _log_resp
+        asyncio.create_task(asyncio.to_thread(self._log_to_db, "assistant", text, intent, _log_turn, _log_utt, _log_resp))
 
     async def _handle_booking_confirmed_termination(self):
         """
@@ -4004,10 +5614,18 @@ class SipCallSession:
                     await terminate_call(self.call_sid, reason="CALL_COMPLETED_AFTER_BOOKING_CONFIRMED")
 
     async def _send_opening_greeting(self):
+        greeting_turn_id = None
         try:
+            self._greeting_task = self._safe_current_task()
             if getattr(self.booking_session, "greeting_sent", False):
                 logger.info(f"[GREETING_ALREADY_SENT] Greeting already sent for call {self.call_sid}; skipping duplicate.")
                 return
+
+            if getattr(self, "_turn_counter", 0) == 0:
+                self._turn_counter = 1
+                self._active_turn_id = 1
+            greeting_turn_id = self._active_turn_id
+            self._set_rtp_active_turn(greeting_turn_id)
 
             call_direction = "OUTBOUND" if self.call_type == CallType.OUTBOUND else "INBOUND"
             dir_scope = "outbound" if self.call_type == CallType.OUTBOUND else "inbound"
@@ -4107,6 +5725,7 @@ class SipCallSession:
                 "greeting",
                 {
                     "utt_id": utt_id,
+                    "turn_id": greeting_turn_id,
                     "is_greeting": True,
                     "source": selected_source,
                     "call_direction": call_direction
@@ -4119,14 +5738,19 @@ class SipCallSession:
                 f"\n  text='{final_greeting_text}'"
                 f"\n  status=SUCCESS"
             )
+        except asyncio.CancelledError:
+            logger.info(f"[GREETING_INTERRUPTED] Opening greeting interrupted by customer turn call_id={self.call_sid}")
         except Exception as exc:
             logger.error(f"[GREETING ERROR] {exc}", exc_info=True)
         finally:
-            self._ai_speaking = False
-            self._last_ai_speak_end_time = time.monotonic()
-            self._ai_speaking_until = 0.0
-            if not self.ended:
-                await self._emit_status("listening")
+            if getattr(self, "_greeting_task", None) is self._safe_current_task():
+                self._greeting_task = None
+            if not self._is_turn_stale(greeting_turn_id):
+                self._ai_speaking = False
+                self._last_ai_speak_end_time = time.monotonic()
+                self._ai_speaking_until = 0.0
+                if not self.ended:
+                    await self._emit_status("listening")
 
     # ── WebSocket emitters ────────────────────────────────────────
 
@@ -4165,6 +5789,22 @@ class SipCallSession:
 
             ts      = datetime.now(timezone.utc).isoformat()
             is_partial = (event_type == "CUSTOMER_PARTIAL")
+            if speaker == "customer" and utt_id:
+                utt_key = self._utt_state_key(utt_id)
+                if is_partial and self._get_utt_state(utt_id) in ("FINAL_RECEIVED", "PROCESSING", "PROCESSED"):
+                    logger.info(
+                        f"[STT_LATE_PARTIAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                        f"reason=emit_blocked_after_final"
+                    )
+                    return
+                if not is_partial:
+                    if utt_key in self._emitted_final_utts:
+                        logger.info(
+                            f"[STT_DUPLICATE_FINAL_IGNORED] call_id={self.call_sid} utterance_id={utt_id} "
+                            f"reason=customer_final_already_emitted"
+                        )
+                        return
+                    self._emitted_final_utts.add(utt_key)
             role    = "customer" if speaker == "customer" else "assistant"
             payload = {
                 "call_sid": self.call_sid,
@@ -4404,22 +6044,34 @@ class SipCallSession:
     async def _finalise_call_log(self):
         self._finalise_call_log_sync()
 
-    def _log_to_db(self, role: str, text: str, intent: str = ""):
+    def _log_to_db(self, role: str, text: str, intent: str = "", turn_id: Any = None, utt_id: str = "", response_id: str = ""):
         try:
             clean_txt = clean_transcript_text(text)
             db = SessionLocal()
             try:
                 CallService(db).log_conversation_message(
-                    session_id=self.session_id, role=role, message=clean_txt, intent=intent)
+                    session_id=self.session_id, role=role, message=clean_txt, intent=intent, channel="sip")
                 if self.db_call_id:
                     from src.models.call_log import CallLog
                     import json
                     call = db.query(CallLog).filter(CallLog.id == self.db_call_id).first()
                     if call:
-                        # Ensure message is tracked in session message history
-                        msg_entry = {"role": role, "text": clean_txt}
+                        # Ensure message is tracked in session message history with full turn metadata
+                        msg_entry = {
+                            "role": role,
+                            "text": clean_txt,
+                            "call_id": self.call_sid,
+                            "conversation_id": self.session_id,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
                         if intent:
                             msg_entry["intent"] = intent
+                        if turn_id is not None:
+                            msg_entry["turn_id"] = turn_id
+                        if utt_id:
+                            msg_entry["utterance_id"] = utt_id
+                        if response_id:
+                            msg_entry["response_id"] = response_id
                         if not any(m.get("role") == role and m.get("text") == clean_txt for m in self._messages):
                             self._messages.append(msg_entry)
                         call.messages = json.dumps(self._messages)

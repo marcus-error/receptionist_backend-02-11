@@ -739,9 +739,46 @@ def test_murf_upgrades_gen2_to_gen3_and_retries_http_400_for_tamil():
         assert [p[1]["modelVersion"] for p in sent_payloads] == ["GEN1", "GEN3"]
         assert sent_payloads[0][1]["rate"] == 8
 
-    # Crisp short 2-sentence turn (<= 180 chars) must stay in one chunk without split overhead
+    # Crisp short 2-sentence turn (<= 140 chars) must stay in one chunk without split overhead
     short_turn = "Sure, I can schedule a demo for you. May I have your preferred date and time?"
     assert len(_split_tts_chunks(short_turn)) == 1
+
+
+def test_stt_llm_tts_latency_optimizations_and_connection_reuse():
+    from unittest.mock import MagicMock
+    from src.services.sarvam_service import SarvamService
+
+    # 1. STT supports ultra-fast 150ms override while keeping >=1000ms Deepgram utterance_end_ms contract
+    dg_150 = DeepgramStreamingSession(call_id="dg_150", endpointing_ms=150)
+    assert dg_150.endpointing_ms == 150
+    assert dg_150.utterance_end_ms >= 1000
+
+    # 2. Gemini config disables/minimizes thinking across Flash variants with tight 100-token cap
+    for model_name in ("gemini-2.5-flash", "gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3-flash-preview"):
+        cfg = ai_service._build_gemini_config(model_name, "Short prompt")
+        assert cfg.max_output_tokens == 100
+        assert getattr(cfg, "thinking_config", None) is not None
+
+    # 3. Murf and Sarvam keep-alive HTTP clients reuse a single connection pool across calls
+    c1 = murf_tts_mod._get_murf_http_client()
+    c2 = murf_tts_mod._get_murf_http_client()
+    assert c1 is not None and c1 is c2
+
+    sarvam = SarvamService()
+    s1 = sarvam._get_http_client()
+    s2 = sarvam._get_http_client()
+    assert s1 is not None and s1 is s2
+
+    # 4. Murf keep-alive helper wraps HTTP errors and timeouts consistently
+    fake_client = MagicMock()
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.content = b"AUDIO_DATA_BYTES"
+    fake_client.post.return_value = fake_resp
+    with patch("src.services.murf_tts._get_murf_http_client", return_value=fake_client):
+        out = murf_tts_mod._murf_post_bytes("https://example.test/stream", b"{}", {"Content-Type": "application/json"}, 2.0)
+    assert out == b"AUDIO_DATA_BYTES"
+
 
 
 

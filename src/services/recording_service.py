@@ -5,6 +5,24 @@ import wave
 import zipfile
 from datetime import datetime, timedelta, timezone, date
 from typing import List, Optional, Tuple
+try:
+    from zoneinfo import ZoneInfo
+    _IST_TZ = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _to_ist_datetime(dt: Optional[datetime]) -> Optional[datetime]:
+    """
+    Convert a DB datetime to Asia/Kolkata (IST) cleanly without double-converting.
+    Naive datetimes from SQLite/MySQL func.now() are treated as UTC once before converting to IST;
+    tz-aware datetimes are converted from their offset to IST once.
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_IST_TZ)
 from fastapi import HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import or_
@@ -151,11 +169,16 @@ class RecordingService:
                 rec_status = "Failed"
 
             # Check if appointment was created during this call
-            appt = self.db.query(Appointment).filter(
-                Appointment.phone == log.caller_phone,
-                Appointment.created_at >= log.created_at - timedelta(minutes=5),
-                Appointment.created_at <= log.created_at + timedelta(minutes=30)
-            ).first()
+            appt = None
+            if log.created_at:
+                appt = self.db.query(Appointment).filter(
+                    Appointment.phone == log.caller_phone,
+                    Appointment.created_at >= log.created_at - timedelta(minutes=5),
+                    Appointment.created_at <= log.created_at + timedelta(minutes=30)
+                ).first()
+
+            ist_start = _to_ist_datetime(log.created_at)
+            ist_end = _to_ist_datetime(log.updated_at or log.created_at)
 
             call_type_val = log.call_type.value if hasattr(log.call_type, "value") else str(log.call_type or "Inbound")
             audio_url = f"/api/recordings/{log.id}/audio" if disk_path else None
@@ -167,9 +190,11 @@ class RecordingService:
                 "organization_id": log.organization_id,
                 "caller_name": log.caller_name or "Unknown",
                 "caller_phone": log.caller_phone or "Unknown",
-                "call_date": log.created_at.strftime("%Y-%m-%d") if log.created_at else "",
-                "start_time": log.created_at.strftime("%H:%M:%S") if log.created_at else "",
-                "end_time": (log.updated_at or log.created_at).strftime("%H:%M:%S") if log.created_at else "",
+                "created_at": ist_start.isoformat() if ist_start else None,
+                "started_at": ist_start.isoformat() if ist_start else None,
+                "call_date": ist_start.strftime("%Y-%m-%d") if ist_start else "",
+                "start_time": ist_start.strftime("%H:%M:%S") if ist_start else "",
+                "end_time": ist_end.strftime("%H:%M:%S") if ist_end else "",
                 "duration": computed_dur_str,
                 "status": log.status or "Completed",
                 "call_type": call_type_val,
