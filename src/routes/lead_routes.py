@@ -1,8 +1,9 @@
 import logging
+import re
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
@@ -21,6 +22,14 @@ class LeadCreateSchema(BaseModel):
     phone: str
     call_time: datetime
     script: Optional[str] = None
+
+    @field_validator("phone")
+    @classmethod
+    def validate_ten_digit_phone(cls, v: str) -> str:
+        digits = re.sub(r"\D", "", str(v or ""))
+        if len(digits) != 10 or len(set(digits)) == 1:
+            raise ValueError("Phone number must be a valid 10-digit number.")
+        return digits
 
 
 class LeadBulkUploadSchema(BaseModel):

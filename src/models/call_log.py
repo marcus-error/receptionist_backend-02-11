@@ -26,8 +26,8 @@ class CallLog(Base):
     # Channel: distinguishes voice (Twilio/SIP/WebRTC) from web-chat interactions
     channel = Column(String(20), default="voice", nullable=True)  # "voice" | "chat" | "twilio" | "sip"
 
-    status = Column(String(100), default="INBOUND CALL • CONNECTED")
-    duration = Column(String(50), default="02:14")
+    status = Column(String(100), default="ringing")
+    duration = Column(String(50), default="00:00")
 
     caller_said = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
     ai_response = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=True)
@@ -40,12 +40,15 @@ class CallLog(Base):
     recording_duration = Column(Integer, nullable=True)  # in seconds
     recording_error = Column(Text, nullable=True)
 
-    intent = Column(String(150), default="General Inquiry")
-    emotion = Column(String(100), default="Neutral")
-    language = Column(String(50), default="English")
-    rag_source = Column(String(255), default="Active Knowledge Base")
+    intent = Column(String(150), nullable=True, default=None)
+    emotion = Column(String(100), nullable=True, default=None)
+    language = Column(String(50), nullable=True, default=None)
+    rag_source = Column(String(255), nullable=True, default=None)
     receptionist_state = Column(Text, nullable=True)  # JSON or comma-separated steps
     messages = Column(Text().with_variant(LONGTEXT, "mysql"), default="[]")  # Store conversation history as JSON string
+    notes = Column(Text, nullable=True)
+    answered_at = Column(DateTime(timezone=True), nullable=True)
+    ended_at = Column(DateTime(timezone=True), nullable=True)
 
     # Link to a specific lead and script for automated outbound calls
     lead_id = Column(Integer, ForeignKey("leads.id", ondelete="SET NULL"), nullable=True)

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.sql import func
 from src.config.database import Base
 
@@ -22,5 +22,7 @@ class NotificationLog(Base):
 
     status = Column(String(50), nullable=False, default="sent")  # "sent", "failed", "queued"
     error_reason = Column(Text, nullable=True)
+    is_read = Column(Boolean, nullable=False, default=False, server_default="0", index=True)
+    read_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)

@@ -167,34 +167,72 @@ async def sip_inbound_call(
             target_did = request.query_params.get("To") or request.query_params.get("to") or request.query_params.get("did")
         target_user = getattr(payload, "sip_username", None)
 
-        inbound_org_id = getattr(payload, "organization_id", None) or 1
-        if not getattr(payload, "organization_id", None):
+        inbound_org_id = getattr(payload, "organization_id", None)
+        if not inbound_org_id:
             from src.models.sip_config import SipConfig
-            if target_did:
-                clean_did = str(target_did).strip().lstrip('+')
-                cfg_match = db.query(SipConfig).filter(
-                    ((SipConfig.did_number == target_did) |
-                    (SipConfig.did_number == clean_did) |
-                    (SipConfig.did_number == f"+{clean_did}")),
-                    SipConfig.is_active == True
-                ).first()
-                if cfg_match and cfg_match.organization_id:
-                    inbound_org_id = cfg_match.organization_id
-            elif target_user:
-                cfg_match = db.query(SipConfig).filter(
-                    ((SipConfig.sip_username == target_user) |
-                    (SipConfig.login == target_user)),
-                    SipConfig.is_active == True
-                ).first()
-                if cfg_match and cfg_match.organization_id:
-                    inbound_org_id = cfg_match.organization_id
+            from src.models.tenant_database import TenantDatabase
+            from src.services.tenant_db_service import tenant_db_manager
 
-        # Verify organization has an explicitly active SIP configuration
+            def _find_matching_org(session_db):
+                if target_did:
+                    clean_did = str(target_did).strip().lstrip('+')
+                    cfg_match = session_db.query(SipConfig).filter(
+                        ((SipConfig.did_number == target_did) |
+                        (SipConfig.did_number == clean_did) |
+                        (SipConfig.did_number == f"+{clean_did}")),
+                        SipConfig.is_active == True
+                    ).first()
+                    if cfg_match and cfg_match.organization_id:
+                        return cfg_match.organization_id
+                elif target_user:
+                    cfg_match = session_db.query(SipConfig).filter(
+                        ((SipConfig.sip_username == target_user) |
+                        (SipConfig.login == target_user)),
+                        SipConfig.is_active == True
+                    ).first()
+                    if cfg_match and cfg_match.organization_id:
+                        return cfg_match.organization_id
+                return None
+
+            inbound_org_id = _find_matching_org(db)
+            if not inbound_org_id:
+                tenant_regs = db.query(TenantDatabase).filter(TenantDatabase.status == "active").all()
+                for reg in tenant_regs:
+                    try:
+                        tdb = tenant_db_manager.get_tenant_session(reg.organization_id, central_db=db)
+                        try:
+                            found_id = _find_matching_org(tdb)
+                            if found_id:
+                                inbound_org_id = found_id
+                                break
+                        finally:
+                            tdb.close()
+                    except Exception:
+                        continue
+
+        if not inbound_org_id:
+            return {
+                "status": "rejected",
+                "reason": "Unable to resolve target organization for inbound SIP call."
+            }
+
+        # Verify organization has an explicitly active SIP configuration in its own DB
         from src.models.sip_config import SipConfig
-        active_sip = db.query(SipConfig).filter(
-            SipConfig.organization_id == inbound_org_id,
-            SipConfig.is_active == True
-        ).first()
+        from src.services.tenant_db_service import tenant_db_manager
+        if tenant_db_manager.has_tenant_database(inbound_org_id, central_db=db):
+            tdb = tenant_db_manager.get_tenant_session(inbound_org_id, central_db=db)
+            try:
+                active_sip = tdb.query(SipConfig).filter(
+                    SipConfig.organization_id == inbound_org_id,
+                    SipConfig.is_active == True
+                ).first()
+            finally:
+                tdb.close()
+        else:
+            active_sip = db.query(SipConfig).filter(
+                SipConfig.organization_id == inbound_org_id,
+                SipConfig.is_active == True
+            ).first()
         if not active_sip:
             return {
                 "status": "rejected",

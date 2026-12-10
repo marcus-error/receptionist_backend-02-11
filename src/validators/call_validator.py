@@ -12,14 +12,14 @@ class CallLogCreate(BaseModel):
     caller_number: Optional[str] = None
     customer_name: Optional[str] = None
     call_type: Optional[CallType] = CallType.INBOUND
-    status: Optional[str] = "INBOUND CALL • CONNECTED"
-    duration: Optional[str] = "02:14"
+    status: Optional[str] = "ringing"
+    duration: Optional[str] = "00:00"
     caller_said: Optional[str] = None
     ai_response: Optional[str] = None
-    intent: Optional[str] = "General Inquiry"
-    emotion: Optional[str] = "Neutral"
-    language: Optional[str] = "English"
-    rag_source: Optional[str] = "Active Knowledge Base"
+    intent: Optional[str] = None
+    emotion: Optional[str] = None
+    language: Optional[str] = None
+    rag_source: Optional[str] = None
     receptionist_state: Optional[str] = None
 
 
@@ -45,6 +45,9 @@ class CallLogOut(BaseModel):
     rag_source: Optional[str] = None
     receptionist_state: Optional[str] = None
     messages: Optional[str] = None
+    notes: Optional[str] = None
+    answered_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
     lead_id: Optional[int] = None
     outbound_script: Optional[str] = None
     created_at: Optional[datetime] = None

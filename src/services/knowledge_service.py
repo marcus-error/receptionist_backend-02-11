@@ -984,7 +984,7 @@ class KnowledgeService:
         try:
             from src.services.rag_service import rag_service
             from src.services.cache_service import cache_service
-            rag_service.delete_text(str(doc_id))
+            rag_service.delete_text(str(doc_id), organization_id=doc.organization_id)
             rag_service.clear_organization_cache(doc.organization_id)
             if doc.organization_id is not None:
                 cache_service.invalidate_organization(doc.organization_id)

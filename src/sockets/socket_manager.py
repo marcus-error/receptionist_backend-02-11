@@ -104,6 +104,31 @@ async def disconnect(sid):
     print(f"Socket.IO client disconnected: {sid}")
 
 
+async def _handle_manual_room_join(sid, data):
+    """Deny cross-tenant manual room/channel subscription attempts."""
+    info = _sid_tenant_map.get(sid)
+    if not info:
+        return {"ok": False, "error": "Unauthorized"}
+    requested_room = data.get("room") if isinstance(data, dict) else (str(data) if data else "")
+    allowed_room = f"org_{int(info['organization_id'])}" if info.get("organization_id") is not None else None
+    if info.get("role") == "super_admin" or (allowed_room and requested_room == allowed_room):
+        if requested_room:
+            await sio.enter_room(sid, requested_room)
+        return {"ok": True, "room": requested_room}
+    logger.warning(f"[SOCKET_ROOM_DENIED] sid={sid} user_org={info.get('organization_id')} requested_room={requested_room}")
+    return {"ok": False, "error": "Forbidden: cross-tenant room subscription denied"}
+
+
+@sio.on("join_room")
+async def on_join_room(sid, data):
+    return await _handle_manual_room_join(sid, data)
+
+
+@sio.on("subscribe")
+async def on_subscribe(sid, data):
+    return await _handle_manual_room_join(sid, data)
+
+
 def _authorize_call_for_sid(sid: str, call_sid: Optional[str]) -> bool:
     info = _sid_tenant_map.get(sid)
     if not info:

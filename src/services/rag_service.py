@@ -160,10 +160,19 @@ class RagService:
         )
         self.clear_organization_cache(organization_id)
 
-    def delete_text(self, document_id: str):
-        """Delete document vectors by ID."""
+    def delete_text(self, document_id: str, organization_id: Optional[int] = None):
+        """Delete document vectors by ID, scoped to organization_id when provided."""
         try:
-            self.collection.delete(where={"document_id": str(document_id)})
+            if organization_id is not None:
+                where_filter = {
+                    "$and": [
+                        {"document_id": str(document_id)},
+                        {"organization_id": str(organization_id)},
+                    ]
+                }
+            else:
+                where_filter = {"document_id": str(document_id)}
+            self.collection.delete(where=where_filter)
         except Exception as exc:
             logger.warning(f"Failed to delete document {document_id} from SQLite vector store: {exc}")
 
@@ -288,15 +297,17 @@ class RagService:
 
     invalidate_master_context = clear_organization_cache
 
-    def _get_document_version(self, document_id: Optional[str]) -> str:
-        """Returns a cached version identifier for a document based on its updated_at timestamp or chunk count."""
+    def _get_document_version(self, document_id: Optional[str], organization_id: Optional[int] = None) -> str:
+        """Returns a cached version identifier for a document scoped by organization_id and updated_at."""
         if not document_id:
             return "0"
         if not hasattr(self, "_doc_version_cache"):
             self._doc_version_cache = {}
+        org_prefix = f"org_{organization_id}" if organization_id is not None else "superadmin"
+        cache_key = f"{org_prefix}_{document_id}"
         now = time.monotonic()
-        if document_id in self._doc_version_cache:
-            v, exp = self._doc_version_cache[document_id]
+        if cache_key in self._doc_version_cache:
+            v, exp = self._doc_version_cache[cache_key]
             if now < exp:
                 return v
 
@@ -305,11 +316,14 @@ class RagService:
             from src.models.knowledge_doc import KnowledgeDocument
             db = SessionLocal()
             try:
+                q = db.query(KnowledgeDocument)
+                if organization_id is not None:
+                    q = q.filter(KnowledgeDocument.organization_id == int(organization_id))
                 try:
                     d_id = int(document_id)
-                    doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.id == d_id).first()
+                    doc = q.filter(KnowledgeDocument.id == d_id).first()
                 except ValueError:
-                    doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.title == str(document_id)).first()
+                    doc = q.filter(KnowledgeDocument.title == str(document_id)).first()
 
                 if doc and doc.updated_at:
                     ver = str(int(doc.updated_at.timestamp()))
@@ -317,7 +331,7 @@ class RagService:
                     ver = str(doc.chunks or "1")
                 else:
                     ver = "0"
-                self._doc_version_cache[document_id] = (ver, now + 30.0)
+                self._doc_version_cache[cache_key] = (ver, now + 30.0)
                 return ver
             finally:
                 db.close()
@@ -364,17 +378,12 @@ class RagService:
                         doc_val = db_val.query(KnowledgeDocument).filter(KnowledgeDocument.title == str(document_id)).first()
 
                     if doc_val:
-                        # Tenant isolation check:
-                        # 1. Regular tenant query: allow own docs OR shared organization docs
+                        # Strict tenant isolation check:
+                        # 1. Regular tenant query: allow ONLY documents explicitly owned by this organization_id
                         if organization_id is not None:
-                            if doc_val.organization_id is not None and doc_val.organization_id != int(organization_id):
+                            if doc_val.organization_id is None or int(doc_val.organization_id) != int(organization_id):
                                 logger.warning(
-                                    f"[RAG ISOLATION] Refusing document {doc_val.id} (org={doc_val.organization_id}) for requested tenant org {organization_id}"
-                                )
-                                document_id = None
-                            elif doc_val.organization_id is None and doc_val.scope == "superadmin_assistant":
-                                logger.warning(
-                                    f"[RAG ISOLATION] Refusing superadmin assistant document {doc_val.id} for requested tenant org {organization_id}"
+                                    f"[RAG ISOLATION] Refusing document {doc_val.id} (org={doc_val.organization_id}, scope={doc_val.scope}) for requested tenant org {organization_id}"
                                 )
                                 document_id = None
                         else:
@@ -406,7 +415,20 @@ class RagService:
                                     document_id = None
                     else:
                         try:
-                            where_q = {"document_id": str(document_id)}
+                            if organization_id is not None:
+                                where_q = {
+                                    "$and": [
+                                        {"document_id": str(document_id)},
+                                        {"organization_id": str(organization_id)},
+                                    ]
+                                }
+                            else:
+                                where_q = {
+                                    "$and": [
+                                        {"document_id": str(document_id)},
+                                        {"scope": "superadmin_assistant"},
+                                    ]
+                                }
                             cnt = self.collection.count(where=where_q)
                             if cnt > 0:
                                 resolved_id_str = str(document_id)

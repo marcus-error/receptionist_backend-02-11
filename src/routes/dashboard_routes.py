@@ -12,4 +12,5 @@ router.add_api_route("/leads", dashboard_controller.get_leads_summary, methods=[
 router.add_api_route("/staff", dashboard_controller.get_staff_performance, methods=["GET"])
 router.add_api_route("/status", dashboard_controller.get_status, methods=["GET"])
 router.add_api_route("/insights", dashboard_controller.get_insights, methods=["GET"])
+router.add_api_route("/search", dashboard_controller.search_dashboard, methods=["GET"])
 

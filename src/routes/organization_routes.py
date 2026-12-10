@@ -134,8 +134,23 @@ def company_signup(payload: CompanySignupRequest, db: Session = Depends(get_cent
         db.add(UserPermission(user_id=token_resp.user.id, permission_name=p_name, enabled=1))
     db.commit()
 
-    # 4. Provision isolated tenant database and run migrations for the new organization
-    tenant_db_manager.provision_tenant_database(org, db, admin_user=token_resp.user)
+    # 4. Provision isolated tenant database and run migrations for the new organization.
+    # Roll back partial signup records if provisioning fails so no broken org remains.
+    try:
+        tenant_db_manager.provision_tenant_database(org, db, admin_user=token_resp.user)
+    except Exception as prov_err:
+        try:
+            db.query(UserPermission).filter(UserPermission.user_id == token_resp.user.id).delete(synchronize_session=False)
+            db.query(User).filter(User.id == token_resp.user.id).delete(synchronize_session=False)
+            db.query(Subscription).filter(Subscription.organization_id == org.id).delete(synchronize_session=False)
+            db.query(Organization).filter(Organization.id == org.id).delete(synchronize_session=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Organization provisioning failed; no partial organization was created: {prov_err}",
+        )
 
     return {
         "status": "success",

@@ -100,8 +100,12 @@ def get_db():
 
 
 def init_db() -> None:
-    """Create all tables that don't exist yet and seed demo data on first boot."""
-    # Import models here so they're registered on Base.metadata before create_all.
+    """
+    Initialize database connectivity.
+    In production (APP_ENV == 'production'), skips automatic schema modifications,
+    ALTER TABLE statements, historical backfills, and demo data seeding.
+    """
+    # Import models here so they're registered on Base.metadata.
     from src.models import appointment, call_log, knowledge_doc, staff, user  # noqa: F401
     from src.models import organization, permission, subscription, department  # noqa: F401
     from src.models import settings as settings_model  # noqa: F401
@@ -113,6 +117,13 @@ def init_db() -> None:
     from src.models import audit_log  # noqa: F401
     from src.models import block_time  # noqa: F401
     from src.models import tenant_database  # noqa: F401
+
+    if getattr(settings, "APP_ENV", "development") == "production":
+        from sqlalchemy import text
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        print("[STARTUP] Production mode: skipping automatic schema modifications, backfills, and demo seeding.")
+        return
 
     if settings.DB_AUTO_CREATE:
         Base.metadata.create_all(bind=engine)

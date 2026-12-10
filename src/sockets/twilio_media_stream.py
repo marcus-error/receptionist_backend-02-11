@@ -138,7 +138,10 @@ def _save_call(call_sid: str, values: dict):
 
 async def _emit(event: str, payload: dict):
     try:
-        await sio.emit(event, payload)
+        from src.sockets.socket_manager import emit_to_tenant
+        org_id = payload.get("organization_id") if isinstance(payload, dict) else None
+        if org_id is not None:
+            await emit_to_tenant(event, payload, org_id)
     except Exception:
         logger.exception("Socket event failed: %s", event)
 
@@ -597,18 +600,16 @@ async def twilio_voice_stream(websocket: WebSocket):
                 if not call_sid:
                     call_sid = start.get("call_sid", "unknown")
 
-                # Resolve tenant organization from custom parameters, query params, or call_log
-                custom_params = start.get("customParameters", {})
+                # Resolve tenant organization strictly from trusted CallLog (across central/tenant DBs) or verified JWT token
                 resolved_org_id = None
-                if custom_params.get("organization_id"):
+                ws_token = websocket.query_params.get("token")
+                if ws_token:
                     try:
-                        resolved_org_id = int(custom_params.get("organization_id"))
-                    except (ValueError, TypeError):
-                        resolved_org_id = None
-                if resolved_org_id is None and websocket.query_params.get("organization_id"):
-                    try:
-                        resolved_org_id = int(websocket.query_params.get("organization_id"))
-                    except (ValueError, TypeError):
+                        from src.config.jwt import decode_access_token
+                        tok_payload = decode_access_token(ws_token)
+                        if tok_payload and tok_payload.get("organization_id"):
+                            resolved_org_id = int(tok_payload["organization_id"])
+                    except Exception:
                         resolved_org_id = None
 
                 db = SessionLocal()
@@ -618,6 +619,26 @@ async def twilio_voice_stream(websocket: WebSocket):
                         c_log = db.query(CallLog).filter(CallLog.call_sid == call_sid).first()
                         if c_log and c_log.organization_id:
                             resolved_org_id = c_log.organization_id
+                        if resolved_org_id is None:
+                            from src.models.tenant_database import TenantDatabase
+                            from src.services.tenant_db_service import tenant_db_manager
+                            for reg in db.query(TenantDatabase).filter(TenantDatabase.status == "active").all():
+                                try:
+                                    tdb = tenant_db_manager.get_tenant_session(reg.organization_id, central_db=db)
+                                    try:
+                                        tc = tdb.query(CallLog).filter(CallLog.call_sid == call_sid).first()
+                                        if tc:
+                                            resolved_org_id = tc.organization_id or reg.organization_id
+                                            break
+                                    finally:
+                                        tdb.close()
+                                except Exception:
+                                    continue
+
+                    if resolved_org_id is None:
+                        logger.warning(f"[TWILIO_WS_DENIED] Unauthenticated or unrecognized CallSid={call_sid}")
+                        await websocket.close(code=1008)
+                        return
 
                     active_doc_id: Optional[str] = rag_service._resolve_active_document_id(resolved_org_id) if resolved_org_id is not None else None
                     active_doc_title: str = "No Active Document"
@@ -653,6 +674,7 @@ async def twilio_voice_stream(websocket: WebSocket):
                 await _emit("live_call_started", {
                     "call_sid": call_sid,
                     "stream_sid": stream_sid,
+                    "organization_id": resolved_org_id,
                     "status": "connected",
                     "active_rag": active_doc_title,
                 })

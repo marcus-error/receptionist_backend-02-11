@@ -1,6 +1,6 @@
 import logging
 from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, desc, func
 
@@ -87,6 +87,7 @@ def list_notification_logs(
         stats_base = stats_base.filter(NotificationLog.organization_id == current_user.organization_id)
 
     total_sent = stats_base.filter(NotificationLog.status == "sent").count()
+    unread_count = stats_base.filter(NotificationLog.is_read == False).count()
     customer_count = stats_base.filter(NotificationLog.recipient_type == "customer").count()
     staff_count = stats_base.filter(NotificationLog.recipient_type == "staff").count()
     whatsapp_count = stats_base.filter(NotificationLog.channel == "whatsapp").count()
@@ -107,17 +108,61 @@ def list_notification_logs(
             "message_body": item.message_body,
             "status": item.status,
             "error_reason": item.error_reason,
+            "is_read": bool(getattr(item, "is_read", False)),
+            "read_at": item.read_at.isoformat() if getattr(item, "read_at", None) else None,
             "created_at": item.created_at.isoformat() if item.created_at else None,
         })
 
     return {
         "total": total,
+        "unread_count": unread_count,
         "logs": items,
         "stats": {
             "total_sent": total_sent,
+            "unread_count": unread_count,
             "customer_count": customer_count,
             "staff_count": staff_count,
             "whatsapp_count": whatsapp_count,
             "email_count": email_count,
         }
     }
+
+
+@router.post("/{notification_id}/read")
+def mark_notification_as_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Mark a single notification as read for the authenticated organization."""
+    query = db.query(NotificationLog).filter(NotificationLog.id == notification_id)
+    if current_user.role != "super_admin":
+        query = query.filter(NotificationLog.organization_id == current_user.organization_id)
+    notif = query.first()
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if not notif.is_read:
+        notif.is_read = True
+        notif.read_at = func.now()
+        db.commit()
+        db.refresh(notif)
+    return {
+        "status": "success",
+        "id": notif.id,
+        "is_read": bool(notif.is_read),
+        "read_at": notif.read_at.isoformat() if notif.read_at else None,
+    }
+
+
+@router.post("/read-all")
+def mark_all_notifications_as_read(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Mark all unread notifications as read for the authenticated organization."""
+    query = db.query(NotificationLog).filter(NotificationLog.is_read == False)
+    if current_user.role != "super_admin":
+        query = query.filter(NotificationLog.organization_id == current_user.organization_id)
+    updated = query.update({"is_read": True, "read_at": func.now()}, synchronize_session=False)
+    db.commit()
+    return {"status": "success", "marked_read": updated}

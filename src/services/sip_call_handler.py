@@ -528,6 +528,10 @@ def get_active_call(call_sid: str) -> Optional["SipCallSession"]:
     return _active_sip_calls.get(call_sid)
 
 
+def get_all_active_calls() -> Dict[str, "SipCallSession"]:
+    return dict(_active_sip_calls)
+
+
 def register_call(session: "SipCallSession"):
     _active_sip_calls[session.call_sid] = session
 
@@ -663,11 +667,14 @@ async def terminate_call(call_id: Optional[str] = None, reason: str = "LOCAL_HAN
         "caller_name": session.caller_name,
     }
     try:
-        from src.sockets.socket_manager import sio
-        await sio.emit("call_status_update", status_payload)
-        await sio.emit("CALL_ENDED", payload)
-        await sio.emit("call_ended", payload)
-        await sio.emit("call_status_event", {"call_sid": session.call_sid, "phase": "idle", "timestamp": ts})
+        from src.sockets.socket_manager import emit_to_tenant
+        org_id = getattr(session, "organization_id", None)
+        payload["organization_id"] = org_id
+        status_payload["organization_id"] = org_id
+        await emit_to_tenant("call_status_update", status_payload, org_id)
+        await emit_to_tenant("CALL_ENDED", payload, org_id)
+        await emit_to_tenant("call_ended", payload, org_id)
+        await emit_to_tenant("call_status_event", {"call_sid": session.call_sid, "organization_id": org_id, "phase": "idle", "timestamp": ts}, org_id)
     except Exception as exc:
         logger.warning(f"[SOCKET EMIT ERROR] {exc}")
 
@@ -904,6 +911,9 @@ class SipCallSession:
         self._finalise_lock = threading.Lock()
         self._call_log_finalised = False
         self._terminated = False
+        self.answered_at = datetime.now(timezone.utc)
+        self.is_on_hold = False
+        self.is_muted = False
         register_call(self)
         logger.info(f"[SIP CALL] New session: {self.call_sid} from {caller_phone} org={organization_id} agent={self.agent_id}")
 
@@ -914,12 +924,18 @@ class SipCallSession:
         self.two_way_recorder.start()
         await self._create_call_log()
         try:
-            from src.sockets.socket_manager import sio
+            from src.sockets.socket_manager import emit_to_tenant
+            answered_iso = self.answered_at.isoformat() if getattr(self, "answered_at", None) else datetime.now(timezone.utc).isoformat()
+            answered_ms = int(self.answered_at.timestamp() * 1000) if getattr(self, "answered_at", None) else int(time.time() * 1000)
             payload = {
                 "call_sid": self.call_sid,
                 "call_id": self.call_sid,
                 "id": self.call_sid,
+                "organization_id": self.organization_id,
                 "status": "in-progress",
+                "answered_at": answered_iso,
+                "start_time": answered_ms,
+                "created_at": answered_iso,
                 "customer_number": self.caller_phone,
                 "caller_number": self.caller_phone,
                 "caller_phone": self.caller_phone,
@@ -938,9 +954,9 @@ class SipCallSession:
                 }
             }
             if self.call_type == CallType.INBOUND:
-                await sio.emit("incoming-call", payload)
-                await sio.emit("incoming_call", payload)
-            await sio.emit("call_status_update", payload)
+                await emit_to_tenant("incoming-call", payload, self.organization_id)
+                await emit_to_tenant("incoming_call", payload, self.organization_id)
+            await emit_to_tenant("call_status_update", payload, self.organization_id)
         except Exception:
             pass
         # Launch Deepgram real-time streaming session
@@ -1086,18 +1102,19 @@ class SipCallSession:
             except Exception:
                 pass
             await self._emit_status("idle")
-            from src.sockets.socket_manager import sio
+            from src.sockets.socket_manager import emit_to_tenant
             end_payload = {
                 "call_sid": self.call_sid,
                 "call_id": self.call_sid,
                 "id": self.call_sid,
+                "organization_id": self.organization_id,
                 "status": "completed",
                 "customer_number": self.caller_phone,
                 "caller_number": self.caller_phone,
             }
-            await sio.emit("call_status_update", end_payload)
-            await sio.emit("call_ended", end_payload)
-            await sio.emit("CALL_ENDED", end_payload)
+            await emit_to_tenant("call_status_update", end_payload, self.organization_id)
+            await emit_to_tenant("call_ended", end_payload, self.organization_id)
+            await emit_to_tenant("CALL_ENDED", end_payload, self.organization_id)
         except Exception as exc:
             logger.warning(f"[SIP CALL] Teardown error {self.call_sid}: {exc}")
 
@@ -2804,16 +2821,17 @@ class SipCallSession:
                 pass
 
         try:
-            from src.sockets.socket_manager import sio
+            from src.sockets.socket_manager import emit_to_tenant
             if wav_bytes and len(wav_bytes) > 320:
-                await sio.emit("audio_chunk", {
+                await emit_to_tenant("audio_chunk", {
                     "call_sid": self.call_sid,
+                    "organization_id": self.organization_id,
                     "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
                     "mime_type": "audio/wav",
                     "text": text, "speaker": "customer",
                     "utterance_id": utt_id,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
+                }, self.organization_id)
         except Exception as e:
             logger.warning(f"[AUDIO MONITOR] {e}")
 
@@ -3503,15 +3521,16 @@ class SipCallSession:
             f"\n  utterance_id={utt_id}"
         )
 
-        # Emit live AI telemetry to the monitor UI immediately
+        # Emit live AI telemetry to the monitor UI immediately (tenant-isolated)
         try:
-            from src.sockets.socket_manager import sio
-            await sio.emit("ai_telemetry", {
+            from src.sockets.socket_manager import emit_to_tenant
+            await emit_to_tenant("ai_telemetry", {
                 "call_sid": self.call_sid,
+                "organization_id": self.organization_id,
                 "intent": intent_name,
                 "emotion": emotion_name,
                 "timestamp": datetime.now(timezone.utc).isoformat()
-            })
+            }, self.organization_id)
         except Exception:
             pass
 
@@ -4715,6 +4734,7 @@ class SipCallSession:
                         "call_sid": self.call_sid,
                         "call_id": self.call_sid,
                         "conversation_id": self.session_id,
+                        "organization_id": self.organization_id,
                         "utterance_id": f"ai_{utt_id}" if not str(utt_id).startswith("ai_") else str(utt_id),
                         "response_id": response_id,
                         "type": "AI_RESPONSE",
@@ -4731,14 +4751,15 @@ class SipCallSession:
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                         "rag_source": "RAG" if (metrics and metrics.get("rag_used")) else "Active Knowledge Base",
                     }
-                    await sio.emit("ai_response", final_payload)
-                    await sio.emit("transcript_event", final_payload)
+                    from src.sockets.socket_manager import emit_to_tenant
+                    await emit_to_tenant("ai_response", final_payload, self.organization_id)
+                    await emit_to_tenant("transcript_event", final_payload, self.organization_id)
                 except Exception as _em_err:
                     logger.debug(f"[FINAL_AI_EMIT_ERR] {_em_err}")
 
             # Emit pipeline_latency event via Socket.IO and structured [RESPONSE_LATENCY_BREAKDOWN]
             try:
-                from src.sockets.socket_manager import sio
+                from src.sockets.socket_manager import emit_to_tenant
                 stt_lat = metrics.get("stt_latency_ms", 0)
                 ctx_lat = metrics.get("context_latency_ms", 0)
                 rag_lat = metrics.get("rag_latency_ms", 0)
@@ -4822,7 +4843,7 @@ class SipCallSession:
                     "target_met": (tot_cust_to_ai <= 2000),
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
-                await sio.emit("pipeline_latency", latency_payload)
+                await emit_to_tenant("pipeline_latency", latency_payload, self.organization_id)
             except Exception as _l_err:
                 logger.warning(f"[LATENCY_EMIT] {_l_err}")
 
@@ -5194,6 +5215,7 @@ class SipCallSession:
                         "call_sid": self.call_sid,
                         "call_id": self.call_sid,
                         "conversation_id": self.session_id,
+                        "organization_id": self.organization_id,
                         "audio_base64": b64,
                         "mime_type": mime,
                         "text": text,
@@ -5205,7 +5227,8 @@ class SipCallSession:
                         "utterance_id": utt_id,
                         "timestamp": ts,
                     }
-                    await sio.emit("ai_audio_chunk", payload_audio)
+                    from src.sockets.socket_manager import emit_to_tenant
+                    await emit_to_tenant("ai_audio_chunk", payload_audio, self.organization_id)
                     logger.info(
                         f"\n[AI_LAPTOP_MONITOR]"
                         f"\n  call_id={self.call_sid}"
@@ -5241,8 +5264,10 @@ class SipCallSession:
                     "rag_source": "RAG" if (metrics and metrics.get("rag_used")) else "Active Knowledge Base",
                 }
                 if is_chunk:
-                    await sio.emit("ai_chunk", payload_ai)
-                    await sio.emit("transcript_event", payload_ai)
+                    from src.sockets.socket_manager import emit_to_tenant
+                    payload_ai["organization_id"] = self.organization_id
+                    await emit_to_tenant("ai_chunk", payload_ai, self.organization_id)
+                    await emit_to_tenant("transcript_event", payload_ai, self.organization_id)
                     logger.info(
                         f"\n[LIVE_CONVERSATION_EVENT]"
                         f"\n  call_id={self.call_sid}"
@@ -5253,8 +5278,10 @@ class SipCallSession:
                         f"\n  event_type=AI_CHUNK"
                     )
                 else:
-                    await sio.emit("ai_response", payload_ai)
-                    await sio.emit("transcript_event", payload_ai)
+                    from src.sockets.socket_manager import emit_to_tenant
+                    payload_ai["organization_id"] = self.organization_id
+                    await emit_to_tenant("ai_response", payload_ai, self.organization_id)
+                    await emit_to_tenant("transcript_event", payload_ai, self.organization_id)
                     logger.info(
                         f"\n[LIVE_CONVERSATION_EVENT]"
                         f"\n  call_id={self.call_sid}"
@@ -5411,7 +5438,8 @@ class SipCallSession:
                                     "target_met": (cust_to_ai <= 2000),
                                     "timestamp": datetime.now(timezone.utc).isoformat(),
                                 }
-                                await sio.emit("pipeline_latency", latency_payload)
+                                from src.sockets.socket_manager import emit_to_tenant
+                                await emit_to_tenant("pipeline_latency", latency_payload, self.organization_id)
                             except Exception as _em_err:
                                 logger.warning(f"[LATENCY_EMIT] {_em_err}")
 
@@ -5834,27 +5862,28 @@ class SipCallSession:
 
     async def _emit_transcript(self, speaker: str, text: str):
         try:
-            from src.sockets.socket_manager import sio
+            from src.sockets.socket_manager import emit_to_tenant
             clean_txt = clean_transcript_text(text)
             source = "CUSTOMER" if speaker == "customer" else "AI"
             audio_source = "CUSTOMER_RTP" if source == "CUSTOMER" else "AI_TTS"
-            await sio.emit("transcript_event", {
+            await emit_to_tenant("transcript_event", {
                 "call_sid": self.call_sid,
                 "call_id": self.call_sid,
                 "conversation_id": self.session_id,
+                "organization_id": self.organization_id,
                 "speaker": speaker,
                 "source": source,
                 "audio_source": audio_source,
                 "text": clean_txt,
                 "timestamp": datetime.now(timezone.utc).isoformat()
-            })
+            }, self.organization_id)
         except Exception as exc:
             logger.warning(f"[TRANSCRIPT] {exc}")
 
     async def _emit_transcript_typed(self, event_type: str, utt_id: str, text: str, extra_meta: Optional[Dict[str, Any]] = None):
         """Emit structured transcript event: CUSTOMER_PARTIAL / CUSTOMER_FINAL / AI_RESPONSE / etc."""
         try:
-            from src.sockets.socket_manager import sio
+            from src.sockets.socket_manager import emit_to_tenant
             clean_txt = clean_transcript_text(text)
             speaker = "customer" if event_type.startswith("CUSTOMER") else "ai"
             source = "CUSTOMER" if speaker == "customer" else "AI"
@@ -5888,6 +5917,7 @@ class SipCallSession:
                 "call_sid": self.call_sid,
                 "call_id": self.call_sid,
                 "conversation_id": self.session_id,
+                "organization_id": self.organization_id,
                 "utterance_id": utt_id,
                 "type": event_type,
                 "event_type": event_type,
@@ -5904,10 +5934,10 @@ class SipCallSession:
             if extra_meta:
                 payload.update(extra_meta)
 
-            await sio.emit("transcript_event", payload)
-            await sio.emit("call_transcript", payload)
+            await emit_to_tenant("transcript_event", payload, self.organization_id)
+            await emit_to_tenant("call_transcript", payload, self.organization_id)
             if speaker == "customer":
-                await sio.emit("customer_transcript", payload)
+                await emit_to_tenant("customer_transcript", payload, self.organization_id)
 
             emit_tag = "CUSTOMER_PARTIAL_EMIT" if is_partial else "CUSTOMER_FINAL_EMIT"
             logger.info(
@@ -5930,18 +5960,27 @@ class SipCallSession:
 
     async def _emit_status(self, phase: str):
         try:
-            from src.sockets.socket_manager import sio
-            await sio.emit("call_status_event", {
-                "call_sid": self.call_sid, "phase": phase,
-                "timestamp": datetime.now(timezone.utc).isoformat()})
+            from src.sockets.socket_manager import emit_to_tenant
+            await emit_to_tenant("call_status_event", {
+                "call_sid": self.call_sid,
+                "organization_id": self.organization_id,
+                "phase": phase,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }, self.organization_id)
         except Exception:
             pass
 
     # ── Database ──────────────────────────────────────────────────
 
+    def _get_call_db(self):
+        from src.services.tenant_db_service import tenant_db_manager
+        if self.organization_id and tenant_db_manager.has_tenant_database(self.organization_id):
+            return tenant_db_manager.get_tenant_session(self.organization_id)
+        return SessionLocal()
+
     async def _create_call_log(self):
         try:
-            db = SessionLocal()
+            db = self._get_call_db()
             try:
                 from src.models.call_log import CallLog
                 call = None
@@ -6054,7 +6093,7 @@ class SipCallSession:
                     rec_err = str(e)
                     logger.warning(f"[RECORDING] Save error: {e}")
 
-                db = SessionLocal()
+                db = self._get_call_db()
                 try:
                     from src.models.call_log import CallLog
                     call = None
@@ -6083,6 +6122,8 @@ class SipCallSession:
 
                     call.status = "completed"
                     call.duration = duration_str
+                    call.answered_at = getattr(self, "answered_at", None) or call.answered_at or call.created_at
+                    call.ended_at = datetime.now(timezone.utc)
                     call.call_type = self.call_type
                     call.messages = json.dumps(self._messages)
                     user_msgs = [m.get("text", "") for m in self._messages if m.get("role") in ("user", "customer") and m.get("text")]
@@ -6125,7 +6166,7 @@ class SipCallSession:
     def _log_to_db(self, role: str, text: str, intent: str = "", turn_id: Any = None, utt_id: str = "", response_id: str = ""):
         try:
             clean_txt = clean_transcript_text(text)
-            db = SessionLocal()
+            db = self._get_call_db()
             try:
                 CallService(db).log_conversation_message(
                     session_id=self.session_id, role=role, message=clean_txt, intent=intent, channel="sip")
