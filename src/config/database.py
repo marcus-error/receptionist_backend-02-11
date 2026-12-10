@@ -81,6 +81,15 @@ def execute_with_retry(fn, max_retries: int = 5, base_delay: float = 0.05, max_d
         raise last_err
 
 
+def get_central_db():
+    """FastAPI dependency that always yields the central registry DB session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
 def get_db():
     """FastAPI dependency that yields a DB session and always closes it."""
     db = SessionLocal()
@@ -103,6 +112,7 @@ def init_db() -> None:
     from src.models import webhook  # noqa: F401
     from src.models import audit_log  # noqa: F401
     from src.models import block_time  # noqa: F401
+    from src.models import tenant_database  # noqa: F401
 
     if settings.DB_AUTO_CREATE:
         Base.metadata.create_all(bind=engine)

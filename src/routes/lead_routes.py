@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db, resolve_tenant_org_id
 from src.models.user import User
 from src.models.lead import Lead
 from src.services.lead_service import LeadService
@@ -45,29 +45,29 @@ class LeadActivityCreateSchema(BaseModel):
 
 @router.get("/metrics")
 def get_leads_metrics(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Retrieve dynamic summary card metrics calculated from real database records."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     svc = LeadService(db)
     return svc.get_metrics(org_id)
 
 
 @router.get("/services")
 def get_leads_services(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Retrieve distinct list of products/services discussed or booked."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     svc = LeadService(db)
     return svc.get_services(org_id)
 
 
 @router.post("/sync")
 def sync_leads_from_history(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Synchronize existing calls and appointments into the Leads table."""
@@ -93,11 +93,11 @@ def list_leads(
     pageSize: Optional[int] = Query(None, le=500, description="Alias for limit"),
     offset: Optional[int] = Query(None),  # Backward compatibility
     status: Optional[str] = Query(None),  # Backward compatibility for dialer
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """List leads with multi-filter, search, sorting and server-side pagination."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     eff_limit = pageSize or limit
     
     # Handle backward compatibility with dialer page offset parameter
@@ -126,11 +126,11 @@ def list_leads(
 @router.get("/{lead_id}")
 def get_lead_details(
     lead_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Fetch complete end-to-end history for a specific lead."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     svc = LeadService(db)
     details = svc.get_lead_details(lead_id, org_id)
     if not details:
@@ -142,11 +142,11 @@ def get_lead_details(
 def update_lead(
     lead_id: int,
     payload: LeadUpdateSchema,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Update lead status, appointment status, follow-up, or notes."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     svc = LeadService(db)
     updated = svc.update_lead(lead_id, org_id, payload.model_dump(exclude_unset=True))
     if not updated:
@@ -158,11 +158,11 @@ def update_lead(
 def add_lead_activity(
     lead_id: int,
     payload: LeadActivityCreateSchema,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Append a timeline activity event or note to the lead."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     lead = db.query(Lead).filter(Lead.id == lead_id, Lead.organization_id == org_id).first()
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
@@ -192,12 +192,12 @@ def add_lead_activity(
 @router.post("/upload")
 def upload_leads(
     payload: LeadBulkUploadSchema,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Bulk upload leads for the automated dialer."""
     created = []
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     try:
         for item in payload.leads:
             lead = Lead(
@@ -228,11 +228,11 @@ def upload_leads(
 @router.delete("/{lead_id}")
 def delete_lead(
     lead_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Cancel or delete a lead."""
-    org_id = current_user.organization_id or 1
+    org_id = resolve_tenant_org_id(current_user)
     lead = db.query(Lead).filter(
         Lead.id == lead_id, 
         Lead.organization_id == org_id

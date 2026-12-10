@@ -128,10 +128,10 @@ class TelephonyService:
             except Exception:
                 pass
 
-        # 0. Check active registrar session first
+        # 0. Check active registrar session first (strictly scoped to this organization)
         try:
             from src.services.sip_registrar import get_registration_status
-            st = get_registration_status()
+            st = get_registration_status(organization_id=self.org_id)
             if st.get("status") == "registered":
                 return True, f"SIP Trunk Active & Registered via UDP ({host})", 15
         except Exception:
@@ -791,6 +791,7 @@ class TelephonyService:
                 event_payload = {
                     "call_id": call.id,
                     "call_sid": call_sid,
+                    "organization_id": self.org_id,
                     "caller_phone": "+1 (555) 019-2831",
                     "caller_name": "SIP E2E Test Runner",
                     "status": "completed",
@@ -798,7 +799,8 @@ class TelephonyService:
                     "source": "sip_trunk_e2e",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
-                await sio.emit("incoming-call", event_payload)
+                from src.sockets.socket_manager import emit_to_tenant
+                await emit_to_tenant("incoming-call", event_payload, self.org_id)
 
                 steps.append({
                     "step": "4",
@@ -968,6 +970,7 @@ class TelephonyService:
             event_payload = {
                 "call_id": db_call_id or csid,
                 "call_sid": csid,
+                "organization_id": self.org_id,
                 "caller_phone": to_num,
                 "caller_name": f"Outbound → {to_num}",
                 "status": "in-progress",
@@ -976,9 +979,10 @@ class TelephonyService:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
             try:
+                from src.sockets.socket_manager import emit_to_tenant
                 loop = asyncio.get_running_loop()
                 if loop and loop.is_running():
-                    loop.create_task(sio.emit("outgoing-call", event_payload))
+                    loop.create_task(emit_to_tenant("outgoing-call", event_payload, self.org_id))
             except RuntimeError:
                 pass
         except Exception as sio_err:

@@ -1,48 +1,77 @@
 from typing import List, Optional
-from fastapi import Depends, HTTPException, Security, status
+from fastapi import Depends, HTTPException, Query, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from src.config.database import get_db
+from src.config.database import get_central_db, get_db
 from src.config.jwt import decode_access_token
 from src.models.user import User
 from src.models.permission import UserPermission
 from src.models.subscription import Subscription
 from src.models.organization import Organization
+from src.models.tenant_database import TenantDatabase
+from src.services.tenant_db_service import get_tenant_db_for_org, tenant_db_manager
 
 security_scheme = HTTPBearer(auto_error=False)
 
 
+def _resolve_org_display_name(db: Session, user: User) -> str:
+    if user.organization_id:
+        org = db.query(Organization).filter(Organization.id == user.organization_id).first()
+        if org:
+            return org.name
+    if user.role == "super_admin":
+        return "Platform Administration"
+    return "Unassigned Organization"
+
+
 def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Security(security_scheme),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_central_db)
 ) -> User:
-    user = None
-    if credentials and credentials.credentials:
-        token = credentials.credentials
-        payload = decode_access_token(token)
-        if payload and "sub" in payload:
-            user_id = payload.get("sub")
-            try:
-                user = db.query(User).filter(User.id == int(user_id), User.is_active == 1).first()
-            except Exception:
-                user = None
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token required"
+        )
 
-    # Fallback to active admin user if no valid token is provided (local dashboard access)
-    if not user:
-        user = db.query(User).filter(User.role == "admin", User.is_active == 1).first()
-        if not user:
-            user = db.query(User).filter(User.role == "super_admin", User.is_active == 1).first()
-        if not user:
-            user = db.query(User).filter(User.is_active == 1).first()
+    token = credentials.credentials
+    payload = decode_access_token(token)
+    if not payload or "sub" not in payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token"
+        )
+
+    user = None
+    user_id = payload.get("sub")
+    try:
+        user = db.query(User).filter(User.id == int(user_id), User.is_active == 1).first()
+    except Exception:
+        user = None
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication token required or no active user account found"
+            detail="Authentication token required or user account inactive"
         )
 
-    # Attach permissions
+    # Validate JWT organization_id claim against DB user membership
+    token_org_id = payload.get("organization_id")
+    if user.role != "super_admin":
+        if token_org_id is not None and user.organization_id is not None and int(token_org_id) != int(user.organization_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: token organization mismatch"
+            )
+        if user.organization_id:
+            org = db.query(Organization).filter(Organization.id == user.organization_id).first()
+            if not org:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization not found")
+            if org.status == "suspended":
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization is suspended")
+
+    # Attach permissions without altering user.role or overwriting organization_name with role labels
     if user.role == "super_admin":
         user.permissions = [
             "dashboard", "calls", "recordings", "live_calls", "reports",
@@ -50,16 +79,66 @@ def get_current_user(
             "ai_config", "telephony", "whatsapp", "email", "crm",
             "integrations", "settings", "user_management", "organization_management"
         ]
-        user.organization_name = "Super Admin"
     else:
         perms = db.query(UserPermission.permission_name).filter(
             UserPermission.user_id == user.id,
             UserPermission.enabled == 1
         ).all()
         user.permissions = [p[0] for p in perms]
-        user.organization_name = "Admin"
 
+    user.organization_name = _resolve_org_display_name(db, user)
     return user
+
+
+def resolve_tenant_org_id(current_user: User, requested_org_id: Optional[int] = None) -> int:
+    """
+    Strictly resolve the authenticated tenant organization_id.
+    Non-super-admin users receive 403 Forbidden if they attempt to target another organization_id.
+    """
+    if current_user.role == "super_admin":
+        if requested_org_id is not None:
+            return int(requested_org_id)
+        if current_user.organization_id is not None:
+            return int(current_user.organization_id)
+        return 1
+
+    if not current_user.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: user does not belong to an organization."
+        )
+
+    if requested_org_id is not None and int(requested_org_id) != int(current_user.organization_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: cross-tenant organization access denied."
+        )
+
+    return int(current_user.organization_id)
+
+
+def get_tenant_db(
+    organization_id: Optional[int] = Query(None),
+    current_user: User = Depends(get_current_user),
+    central_db: Session = Depends(get_central_db),
+):
+    """
+    FastAPI dependency yielding an isolated database session for the authenticated tenant.
+    If tenant DB resolution fails, denies the request safely (503) without falling back to another tenant.
+    """
+    org_id = resolve_tenant_org_id(current_user, organization_id)
+    reg = central_db.query(TenantDatabase).filter(TenantDatabase.organization_id == org_id).first()
+
+    # Legacy org #1 compatibility only when org 1 has not been provisioned into its own DB record yet
+    if reg is None and org_id == 1:
+        yield central_db
+        return
+
+    tenant_db = get_tenant_db_for_org(org_id, central_db=central_db)
+    try:
+        yield tenant_db
+    finally:
+        tenant_db.close()
 
 
 def get_optional_current_user(

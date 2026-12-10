@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
-from src.config.database import get_db
+from src.config.database import get_central_db, get_db
 from src.middleware.auth_middleware import get_current_user, require_role
 from src.models.organization import Organization
 from src.models.subscription import Subscription
@@ -12,6 +12,7 @@ from src.models.user import User
 from src.models.permission import UserPermission
 from src.services.auth_service import AuthService
 from src.services.organization_deletion_service import organization_deletion_service
+from src.services.tenant_db_service import tenant_db_manager
 from src.validators.auth_validator import RegisterRequest
 
 router = APIRouter(prefix="/organizations", tags=["Organizations"])
@@ -67,7 +68,7 @@ class OrganizationOut(BaseModel):
 
 
 @router.post("/signup", response_model=dict, status_code=status.HTTP_201_CREATED)
-def company_signup(payload: CompanySignupRequest, db: Session = Depends(get_db)):
+def company_signup(payload: CompanySignupRequest, db: Session = Depends(get_central_db)):
     """Public Company/Organization signup endpoint with KYC fields."""
     # Check if admin email already exists
     existing = db.query(User).filter(User.email == payload.admin_email).first()
@@ -132,6 +133,9 @@ def company_signup(payload: CompanySignupRequest, db: Session = Depends(get_db))
     for p_name in all_perms:
         db.add(UserPermission(user_id=token_resp.user.id, permission_name=p_name, enabled=1))
     db.commit()
+
+    # 4. Provision isolated tenant database and run migrations for the new organization
+    tenant_db_manager.provision_tenant_database(org, db, admin_user=token_resp.user)
 
     return {
         "status": "success",

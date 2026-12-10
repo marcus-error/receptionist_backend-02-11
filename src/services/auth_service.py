@@ -35,19 +35,20 @@ class AuthService:
         if self.repo.get_by_email(payload.email):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
+        created_org = None
         if not organization_id:
             org_name = getattr(payload, "company_name", None) or f"{payload.name}'s Organization"
-            org = Organization(
+            created_org = Organization(
                 name=org_name,
                 organization_type="General",
                 status="active"
             )
-            self.db.add(org)
+            self.db.add(created_org)
             self.db.commit()
-            self.db.refresh(org)
+            self.db.refresh(created_org)
 
             sub = Subscription(
-                organization_id=org.id,
+                organization_id=created_org.id,
                 plan="Trial",
                 status="active",
                 start_date=datetime.now(timezone.utc),
@@ -55,7 +56,7 @@ class AuthService:
             )
             self.db.add(sub)
             self.db.commit()
-            organization_id = org.id
+            organization_id = created_org.id
 
         user = self.repo.create(
             {
@@ -66,6 +67,21 @@ class AuthService:
                 "role": role,
             }
         )
+
+        if created_org is not None:
+            from src.services.tenant_db_service import tenant_db_manager
+            tenant_db_manager.provision_tenant_database(created_org, self.db, admin_user=user)
+            user.organization_name = created_org.name
+        else:
+            org_row = self.db.query(Organization).filter(Organization.id == organization_id).first()
+            user.organization_name = org_row.name if org_row else None
+            from src.services.tenant_db_service import tenant_db_manager
+            if tenant_db_manager.has_tenant_database(organization_id, self.db):
+                tdb = tenant_db_manager.get_tenant_session(organization_id, central_db=self.db)
+                try:
+                    tenant_db_manager.sync_user_to_tenant_db(user, tdb)
+                finally:
+                    tdb.close()
 
         all_perms = [
             "dashboard", "calls", "recordings", "live_calls", "reports",
@@ -105,7 +121,7 @@ class AuthService:
         if not valid_password:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
-        # Fetch permissions
+        # Fetch permissions and actual organization name (never overwrite with role label)
         if user.role == "super_admin":
             permissions = [
                 "dashboard", "calls", "recordings", "live_calls", "reports",
@@ -113,14 +129,19 @@ class AuthService:
                 "ai_config", "telephony", "whatsapp", "email", "crm",
                 "integrations", "settings", "user_management", "organization_management"
             ]
-            user.organization_name = "Super Admin"
         else:
             perms = self.db.query(UserPermission.permission_name).filter(
                 UserPermission.user_id == user.id,
                 UserPermission.enabled == 1
             ).all()
             permissions = [p[0] for p in perms]
-            user.organization_name = "Admin"
+
+        org_name = None
+        if user.organization_id:
+            org = self.db.query(Organization).filter(Organization.id == user.organization_id).first()
+            if org:
+                org_name = org.name
+        user.organization_name = org_name or ("Platform Administration" if user.role == "super_admin" else "Unassigned Organization")
 
         user.permissions = permissions
 

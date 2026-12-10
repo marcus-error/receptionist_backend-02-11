@@ -6,10 +6,10 @@ import base64
 
 from src.config.database import get_db
 from src.controllers import telephony_controller
-from src.middleware.auth_middleware import require_role, get_optional_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db, require_role, resolve_tenant_org_id
 from src.models.call_log import CallLog
 from src.models.user import User
-from src.sockets.socket_manager import sio
+from src.sockets.socket_manager import emit_to_tenant, sio
 from datetime import datetime, timezone
 from src.validators.telephony_validator import (
     TelephonySettingsOut,
@@ -92,10 +92,10 @@ def get_demo_status():
     WITHOUT exposing credentials, SIP accounts, customer PII, or internal tokens.
     """
     try:
-        from src.services.sip_registrar import get_registrar, sip_registrar
+        from src.services.sip_registrar import get_all_registrars
         from src.services.sip_call_handler import get_all_active_calls
-        reg = get_registrar(1) or sip_registrar
-        is_registered = reg.is_registered() if reg else False
+        regs = get_all_registrars()
+        is_registered = any(r.is_registered() for r in regs.values()) if regs else False
         active_calls_count = len(get_all_active_calls())
     except Exception:
         is_registered = False
@@ -217,6 +217,7 @@ async def sip_inbound_call(
         event_payload = {
             "call_id": call.id,
             "call_sid": call_sid,
+            "organization_id": inbound_org_id,
             "caller_phone": payload.caller_phone,
             "caller_name": payload.caller_name,
             "status": "ringing",
@@ -224,8 +225,8 @@ async def sip_inbound_call(
             "source": "sip_trunk",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-        await sio.emit("incoming-call", event_payload)
-        await sio.emit("incoming_call", event_payload)
+        await emit_to_tenant("incoming-call", event_payload, inbound_org_id)
+        await emit_to_tenant("incoming_call", event_payload, inbound_org_id)
 
         # Create an AI session for this call (webhook-based audio bridging).
         # Pass call_sid explicitly so the registry key matches the DB record.
@@ -298,16 +299,19 @@ async def sip_inbound_call(
             except Exception as exc:
                 pass
 
-        await sio.emit("call_ended", {
+        end_org_id = getattr(session, "organization_id", None)
+        await emit_to_tenant("call_ended", {
             "call_sid": call_sid,
+            "organization_id": end_org_id,
             "event": "call_ended",
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
-        await sio.emit("call_status_update", {
+        }, end_org_id)
+        await emit_to_tenant("call_status_update", {
             "call_sid": call_sid,
+            "organization_id": end_org_id,
             "status": "completed",
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        }, end_org_id)
 
         return {"status": "completed", "call_sid": call_sid, "message": "Call session finalised."}
 
@@ -401,19 +405,31 @@ from src.validators.telephony_validator import SipOutboundCallRequest, SipOutbou
 
 
 @router.post("/calls/{call_sid}/hangup")
-async def hangup_call_by_sid(call_sid: str, db: Session = Depends(get_db)):
+async def hangup_call_by_sid(
+    call_sid: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_tenant_db),
+):
     """
     Terminate an active call by call_sid. HTTP fallback used by the frontend
     dialer/CallContext when Socket.IO hangup is not sufficient, or as the
     primary method when the caller hangs up from the admin panel.
     """
-    from src.services.sip_call_handler import terminate_call
+    org_id = resolve_tenant_org_id(current_user)
+    from src.services.sip_call_handler import get_active_call, terminate_call
+    session = get_active_call(call_sid)
+    if session and getattr(session, "organization_id", None) not in (None, org_id) and current_user.role != "super_admin":
+        raise HTTPException(status_code=403, detail="Forbidden: cross-tenant call access denied.")
+
     res = await terminate_call(call_sid, reason="LOCAL_HANGUP")
 
-    # Best-effort: mark the DB record as completed
+    # Best-effort: mark the DB record as completed inside tenant DB
     try:
         from src.models.call_log import CallLog as CallLogModel
-        call_rec = db.query(CallLogModel).filter(CallLogModel.call_sid == call_sid).first()
+        call_rec = db.query(CallLogModel).filter(
+            CallLogModel.call_sid == call_sid,
+            CallLogModel.organization_id == org_id,
+        ).first()
         if call_rec:
             call_rec.status = "completed"
             call_rec.receptionist_state = "CALL ENDED"
@@ -421,12 +437,12 @@ async def hangup_call_by_sid(call_sid: str, db: Session = Depends(get_db)):
     except Exception:
         pass
 
-    # Broadcast via Socket.IO so all connected clients update immediately
+    # Broadcast via Socket.IO strictly to the authenticated tenant room
     try:
         from datetime import datetime, timezone
         ts = datetime.now(timezone.utc).isoformat()
-        await sio.emit("call_ended", {"call_sid": call_sid, "event": "call_ended", "timestamp": ts})
-        await sio.emit("call_status_update", {"call_sid": call_sid, "status": "completed", "timestamp": ts})
+        await emit_to_tenant("call_ended", {"call_sid": call_sid, "organization_id": org_id, "event": "call_ended", "timestamp": ts}, org_id)
+        await emit_to_tenant("call_status_update", {"call_sid": call_sid, "organization_id": org_id, "status": "completed", "timestamp": ts}, org_id)
     except Exception:
         pass
 
@@ -436,10 +452,9 @@ async def hangup_call_by_sid(call_sid: str, db: Session = Depends(get_db)):
 @router.post("/sip/outbound", response_model=SipOutboundCallResponse)
 def make_outbound_call_route(
     payload: SipOutboundCallRequest,
-    current_user: Optional[User] = Depends(get_optional_current_user),
-    db: Session = Depends(get_db)
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_tenant_db)
 ):
-    user_id = current_user.id if current_user else 1
-    org_id = current_user.organization_id if current_user else 1
-    result = TelephonyService(db, user_id=user_id, org_id=org_id).make_outbound_call(payload)
+    org_id = resolve_tenant_org_id(current_user)
+    result = TelephonyService(db, user_id=current_user.id, org_id=org_id).make_outbound_call(payload)
     return SipOutboundCallResponse(**result)

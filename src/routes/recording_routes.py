@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user, require_permission
+from src.middleware.auth_middleware import get_current_user, get_tenant_db, require_permission
 from src.models.user import User
 from src.services.recording_service import RecordingService
 
@@ -29,7 +29,7 @@ def list_call_recordings(
     page: Optional[int] = Query(None, ge=1, description="Page number (starts at 1)"),
     limit: Optional[int] = Query(None, ge=1, le=500, description="Items per page"),
     pageSize: Optional[int] = Query(None, ge=1, le=500, description="Alias for limit"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(require_permission("recordings"))
 ):
     """List real call recordings with period and call direction filtering and multi-tenant organization boundaries."""
@@ -53,7 +53,7 @@ def list_call_recordings(
 @router.get("/{recording_id}")
 def get_call_recording_detail(
     recording_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(require_permission("recordings"))
 ):
     """Get metadata details for a specific call recording."""
@@ -83,7 +83,7 @@ def get_call_recording_detail(
 def stream_call_recording_audio(
     recording_id: int,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     """
@@ -99,7 +99,7 @@ def stream_call_recording_audio(
 @router.get("/{recording_id}/download")
 def download_individual_recording(
     recording_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     """Download individual finalized call recording as a standard WAV file attachment."""
@@ -111,7 +111,7 @@ def download_individual_recording(
 @router.post("/download-bulk")
 def download_bulk_recordings(
     payload: BulkDownloadRequest,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(require_permission("recordings"))
 ):
     """Generate and stream ZIP archive containing recordings and metadata.csv for selected time period."""

@@ -2048,16 +2048,20 @@ class SipRegistrar:
         try:
             from src.config.database import SessionLocal
             from src.models.sip_config import SipConfig
+            from src.services.tenant_db_service import tenant_db_manager
             from sqlalchemy.sql import func as sqlfunc
 
-            db = SessionLocal()
+            if tenant_db_manager.has_tenant_database(self.organization_id):
+                db = tenant_db_manager.get_tenant_session(self.organization_id)
+            else:
+                db = SessionLocal()
             try:
-                cfg = db.query(SipConfig).filter(SipConfig.organization_id == self.organization_id).first()
-                if not cfg:
-                    cfg = db.query(SipConfig).filter(
-                        (SipConfig.sip_host == self.sip_host) &
-                        (SipConfig.sip_username == self.sip_username)
-                    ).first()
+                cfg = db.query(SipConfig).filter(
+                    SipConfig.organization_id == self.organization_id,
+                    SipConfig.is_active == True,
+                ).first() or db.query(SipConfig).filter(
+                    SipConfig.organization_id == self.organization_id
+                ).first()
                 if cfg:
                     cfg.registration_status = status
                     cfg.registration_detail = detail
@@ -2109,12 +2113,16 @@ class SipRegistrar:
             logger.info(f"[SIP REG] Emitting auto-answered incoming call to dashboard: {payload}")
 
             async def _do_emit():
-                await sio.emit("incoming-call", payload)
-                await sio.emit("incoming_call", payload)
-                await sio.emit("call_status_update", {
+                from src.sockets.socket_manager import emit_to_tenant
+                org_id = getattr(session, "organization_id", None)
+                payload["organization_id"] = org_id
+                await emit_to_tenant("incoming-call", payload, org_id)
+                await emit_to_tenant("incoming_call", payload, org_id)
+                await emit_to_tenant("call_status_update", {
                     "call_id": call_identifier,
                     "call_sid": call_identifier,
                     "id": call_identifier,
+                    "organization_id": org_id,
                     "status": "in-progress",
                     "customer_number": caller_phone,
                     "caller_number": caller_phone,
@@ -2124,7 +2132,7 @@ class SipRegistrar:
                     "phone": caller_phone,
                     "name": caller_name,
                     "caller": caller_obj,
-                })
+                }, org_id)
 
             try:
                 loop = _asyncio.get_running_loop()
