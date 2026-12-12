@@ -423,13 +423,14 @@ async def barge_call(
     call.status = "AI + SUPER ADMIN (BARGED)"
     db.commit()
 
-    await sio.emit("call_barged", {
+    await emit_to_tenant("call_barged", {
         "call_id": call.id,
         "call_sid": call.call_sid or call_sid,
+        "organization_id": call.organization_id,
         "barge_state": "AI_AND_SUPER_ADMIN",
         "super_admin_name": current_user.name,
         "timestamp": call.created_at.isoformat() if call.created_at else "",
-    })
+    }, call.organization_id)
 
     return BargeResponse(
         status="success",

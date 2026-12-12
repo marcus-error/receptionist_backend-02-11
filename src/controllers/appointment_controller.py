@@ -4,7 +4,7 @@ from fastapi import Depends, Query
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db
 from src.models.user import User
 from src.services.appointment_service import AppointmentService
 from src.validators.appointment_validator import AppointmentCreate, AppointmentOut, AppointmentUpdate
@@ -26,7 +26,7 @@ def list_appointments(
     status: Optional[str] = Query(None, description="Status filter"),
     time_filter: Optional[str] = Query(None, description="Time filter: all, today, weekly, monthly"),
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ):
     org_id = _get_org_id(current_user)
     effective_limit = limit or pageSize
@@ -45,7 +45,7 @@ def list_appointments(
 def get_appointment(
     appointment_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ) -> AppointmentOut:
     org_id = _get_org_id(current_user)
     return AppointmentService(db).get_appointment(appointment_id, organization_id=org_id)
@@ -54,7 +54,7 @@ def get_appointment(
 def create_appointment(
     payload: AppointmentCreate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ) -> AppointmentOut:
     user_id = current_user.id if current_user else None
     org_id = _get_org_id(current_user)
@@ -65,7 +65,7 @@ def update_appointment(
     appointment_id: int,
     payload: AppointmentUpdate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ) -> AppointmentOut:
     user_id = current_user.id if current_user else None
     org_id = _get_org_id(current_user)
@@ -75,7 +75,7 @@ def update_appointment(
 def delete_appointment(
     appointment_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ) -> dict:
     user_id = current_user.id if current_user else None
     org_id = _get_org_id(current_user)
@@ -85,7 +85,7 @@ def delete_appointment(
 
 def sync_calendar(
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_tenant_db)
 ) -> dict:
     user_id = current_user.id if current_user else None
     return AppointmentService(db).sync_with_google_calendar(user_id=user_id)

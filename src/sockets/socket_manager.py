@@ -67,8 +67,8 @@ async def connect(sid, environ, auth=None):
 
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == int(payload["sub"]), User.is_active == 1).first()
-        if not user:
+        user = db.query(User).filter(User.id == int(payload["sub"])).first()
+        if not user or not bool(getattr(user, "is_active", 0)):
             logger.warning(f"[SOCKET_AUTH_DENIED] sid={sid} reason=user_not_found")
             return False
 

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db
 from src.models.user import User
 from src.models.crm import (
     CrmConnection,
@@ -31,7 +31,7 @@ def _get_org_id(user: Optional[User]) -> int:
 
 @router.get("/connections")
 def get_connections(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -43,7 +43,7 @@ def get_connections(
 @router.post("/connect")
 def save_connection(
     payload: Dict[str, Any],
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -102,7 +102,7 @@ def test_connection(payload: Dict[str, Any]):
 @router.delete("/connections/{connection_id}")
 def disconnect_connection(
     connection_id: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -118,7 +118,7 @@ def disconnect_connection(
 
 @router.get("/settings")
 def get_sync_settings(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -130,7 +130,7 @@ def get_sync_settings(
 @router.post("/settings")
 def save_sync_settings(
     payload: Dict[str, Any],
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -157,7 +157,7 @@ def save_sync_settings(
 
 @router.get("/field-mappings")
 def get_field_mappings(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -169,7 +169,7 @@ def get_field_mappings(
 @router.post("/field-mappings")
 def save_field_mappings(
     payload: List[Dict[str, Any]],
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -186,7 +186,7 @@ def save_field_mappings(
 
 @router.get("/automation-rules")
 def get_automation_rules(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -198,7 +198,7 @@ def get_automation_rules(
 @router.post("/automation-rules")
 def save_automation_rules(
     payload: Dict[str, Any],
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -222,7 +222,7 @@ def save_automation_rules(
 
 @router.get("/sync-logs")
 def get_sync_logs(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -234,7 +234,7 @@ def get_sync_logs(
 @router.post("/sync-logs/{log_id}/retry")
 def retry_sync_log(
     log_id: str,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)
@@ -254,7 +254,7 @@ def retry_sync_log(
 @router.post("/sync/activity")
 def sync_call_activity(
     payload: Dict[str, Any],
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user)
 ):
     org_id = _get_org_id(current_user)

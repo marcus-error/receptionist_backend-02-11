@@ -470,14 +470,19 @@ class AppointmentService:
 
             # Emit real-time Socket.IO notification
             try:
-                from src.sockets.socket_manager import sio
+                from src.sockets.socket_manager import emit_to_tenant
                 import asyncio
                 try:
                     loop = asyncio.get_event_loop()
                     if loop.is_running():
-                        asyncio.run_coroutine_threadsafe(sio.emit("appointment_created", pdata), loop)
+                        asyncio.run_coroutine_threadsafe(
+                            emit_to_tenant("appointment_created", pdata, pdata.get("organization_id")),
+                            loop,
+                        )
                     else:
-                        loop.run_until_complete(sio.emit("appointment_created", pdata))
+                        loop.run_until_complete(
+                            emit_to_tenant("appointment_created", pdata, pdata.get("organization_id"))
+                        )
                 except Exception:
                     pass
             except Exception as e:

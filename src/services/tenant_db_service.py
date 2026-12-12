@@ -168,17 +168,26 @@ class TenantDBManager:
                 "db_url": tenant_url,
             }
 
-        parsed = urlparse(base_url)
-        scheme = parsed.scheme
-        host = parsed.hostname or "localhost"
-        port = parsed.port
+        prov_url = (getattr(settings, "PROVISIONING_DATABASE_URL", None) or "").strip()
+        if not prov_url:
+            if getattr(settings, "APP_ENV", "development") == "production":
+                raise TenantDatabaseError(
+                    "PROVISIONING_DATABASE_URL is required for privileged tenant database provisioning."
+                )
+            prov_url = base_url
+
+        parsed = urlparse(prov_url)
+        app_parsed = urlparse(base_url)
+        scheme = app_parsed.scheme or parsed.scheme
+        host = app_parsed.hostname or parsed.hostname or "localhost"
+        port = app_parsed.port or parsed.port
         tenant_user = f"cz_org_{org.id}"
         tenant_pass = secrets.token_urlsafe(24)
         enc_user = quote_plus(tenant_user)
         enc_pass = quote_plus(tenant_pass)
 
         if "mysql" in scheme:
-            admin_eng = create_engine(base_url, pool_pre_ping=True)
+            admin_eng = create_engine(prov_url, pool_pre_ping=True)
             try:
                 with admin_eng.begin() as conn:
                     conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
@@ -206,8 +215,8 @@ class TenantDBManager:
                 "db_url": tenant_url,
             }
 
-        # PostgreSQL: create dedicated least-privilege role and database and use generated credentials
-        admin_eng = create_engine(base_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
+        # PostgreSQL: create dedicated least-privilege role and database via restricted provisioning connection
+        admin_eng = create_engine(prov_url, isolation_level="AUTOCOMMIT", pool_pre_ping=True)
         try:
             with admin_eng.connect() as conn:
                 role_exists = conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": tenant_user}).first()
@@ -242,6 +251,7 @@ class TenantDBManager:
         org: Organization,
         central_db: Session,
         admin_user=None,
+        defer_activation: bool = False,
     ) -> TenantDatabase:
         """
         Idempotently provision an isolated database for `org` with explicit
@@ -325,18 +335,22 @@ class TenantDBManager:
                 central_db.rollback()
             raise TenantDatabaseError(f"Failed to provision tenant database for org {org.id}: {exc}") from exc
 
-        record.status = "active"
-        record.last_migrated_at = datetime.now(timezone.utc)
+        if defer_activation:
+            record.status = "provisioning"
+        else:
+            record.status = "active"
+            record.last_migrated_at = datetime.now(timezone.utc)
         central_db.commit()
         central_db.refresh(record)
 
-        with self._lock:
-            self._engines[int(org.id)] = tenant_engine
-            self._session_factories[int(org.id)] = sessionmaker(
-                autocommit=False, autoflush=False, bind=tenant_engine
-            )
+        if not defer_activation:
+            with self._lock:
+                self._engines[int(org.id)] = tenant_engine
+                self._session_factories[int(org.id)] = sessionmaker(
+                    autocommit=False, autoflush=False, bind=tenant_engine
+                )
 
-        logger.info(f"[TENANT_DB] Provisioned isolated DB '{spec['db_name']}' for org_id={org.id}")
+        logger.info(f"[TENANT_DB] Provisioned isolated DB '{spec['db_name']}' for org_id={org.id} status={record.status}")
         return record
 
     @staticmethod
@@ -365,7 +379,12 @@ class TenantDBManager:
             ))
         tenant_db.commit()
 
-    def get_tenant_session_factory(self, org_id: int, central_db: Optional[Session] = None) -> sessionmaker:
+    def get_tenant_session_factory(
+        self,
+        org_id: int,
+        central_db: Optional[Session] = None,
+        allow_inactive: bool = False,
+    ) -> sessionmaker:
         if org_id is None or int(org_id) <= 0:
             raise TenantDatabaseError("Valid organization_id is required for tenant database resolution.")
         oid = int(org_id)
@@ -374,7 +393,7 @@ class TenantDBManager:
         cdb = central_db or SessionLocal()
         try:
             reg = cdb.query(TenantDatabase).filter(TenantDatabase.organization_id == oid).first()
-            if not reg or reg.status != "active":
+            if not reg or (not allow_inactive and reg.status != "active"):
                 self.clear_cache(oid)
                 raise TenantDatabaseError(f"Tenant database for organization {oid} is not active.")
 
@@ -414,8 +433,13 @@ class TenantDBManager:
             if own_central:
                 cdb.close()
 
-    def get_tenant_session(self, org_id: int, central_db: Optional[Session] = None) -> Session:
-        factory = self.get_tenant_session_factory(org_id, central_db=central_db)
+    def get_tenant_session(
+        self,
+        org_id: int,
+        central_db: Optional[Session] = None,
+        allow_inactive: bool = False,
+    ) -> Session:
+        factory = self.get_tenant_session_factory(org_id, central_db=central_db, allow_inactive=allow_inactive)
         return factory()
 
     def has_tenant_database(self, org_id: Optional[int], central_db: Optional[Session] = None) -> bool:

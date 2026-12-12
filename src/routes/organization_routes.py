@@ -140,8 +140,10 @@ def company_signup(payload: CompanySignupRequest, db: Session = Depends(get_cent
         tenant_db_manager.provision_tenant_database(org, db, admin_user=token_resp.user)
     except Exception as prov_err:
         try:
+            from src.models.tenant_database import TenantDatabase
             db.query(UserPermission).filter(UserPermission.user_id == token_resp.user.id).delete(synchronize_session=False)
             db.query(User).filter(User.id == token_resp.user.id).delete(synchronize_session=False)
+            db.query(TenantDatabase).filter(TenantDatabase.organization_id == org.id).delete(synchronize_session=False)
             db.query(Subscription).filter(Subscription.organization_id == org.id).delete(synchronize_session=False)
             db.query(Organization).filter(Organization.id == org.id).delete(synchronize_session=False)
             db.commit()

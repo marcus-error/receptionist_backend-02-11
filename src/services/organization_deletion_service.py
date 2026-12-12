@@ -353,7 +353,7 @@ class OrganizationDeletionService:
             from src.sockets.socket_manager import emit_to_tenant
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(emit_to_tenant(org_id, "organization_deleted", {"organization_id": org_id}))
+                loop.create_task(emit_to_tenant("organization_deleted", {"organization_id": org_id}, org_id))
             except RuntimeError:
                 pass
         except Exception as ex:

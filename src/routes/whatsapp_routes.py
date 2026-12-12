@@ -158,7 +158,7 @@ def get_whatsapp_config(
 ):
     org_id = (current_user.organization_id if (current_user and current_user.organization_id) else 1)
     config = _config(db, organization_id=org_id)
-    verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "receptionist_verify_token_2026")
+    verify_token = (os.getenv("WHATSAPP_VERIFY_TOKEN") or "").strip() or None
     base_url = str(request.base_url).rstrip("/")
     webhook_url = f"{base_url}/api/v1/whatsapp/webhook"
     
@@ -524,7 +524,9 @@ def verify_webhook(
     hub_verify_token: str = Query(..., alias="hub.verify_token"),
     hub_challenge: str = Query(..., alias="hub.challenge"),
 ):
-    expected = os.getenv("WHATSAPP_VERIFY_TOKEN", "receptionist_verify_token_2026")
+    expected = (os.getenv("WHATSAPP_VERIFY_TOKEN") or "").strip()
+    if not expected:
+        raise HTTPException(503, "WhatsApp webhook verification token is not configured")
     if hub_mode == "subscribe" and expected and hmac.compare_digest(
         hub_verify_token, expected
     ):

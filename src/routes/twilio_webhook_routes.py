@@ -44,21 +44,33 @@ def _external_request_url(request: Request) -> str:
 
 
 def _verify_twilio_request(request: Request, params: dict, auth_token: Optional[str]) -> None:
-    """Validate X-Twilio-Signature when an auth_token is configured or validation is enforced."""
-    enforce = bool(auth_token) or getattr(settings, "APP_ENV", "development") == "production" or os.getenv("TWILIO_VALIDATE_SIGNATURE", "").lower() == "true"
+    """Reject disabled Twilio webhooks and validate X-Twilio-Signature when enabled."""
+    twilio_globally_enabled = bool(getattr(settings, "TWILIO_ENABLED", False))
+    effective_token = (auth_token or "").strip() or (
+        (getattr(settings, "TWILIO_AUTH_TOKEN", None) or "").strip() if twilio_globally_enabled else ""
+    )
+    if not twilio_globally_enabled and not effective_token:
+        raise HTTPException(status_code=403, detail="Twilio webhooks are disabled")
+
+    enforce = (
+        twilio_globally_enabled
+        or bool(effective_token)
+        or getattr(settings, "APP_ENV", "development") == "production"
+        or os.getenv("TWILIO_VALIDATE_SIGNATURE", "").lower() == "true"
+    )
     if not enforce:
         return
-    if not auth_token:
+    if not effective_token:
         raise HTTPException(status_code=403, detail="Twilio auth token unavailable for signature verification")
     sig = request.headers.get("x-twilio-signature") or request.headers.get("X-Twilio-Signature") or ""
     if not sig:
         raise HTTPException(status_code=403, detail="Missing X-Twilio-Signature header")
 
     ext_url = _external_request_url(request)
-    expected = compute_twilio_signature(ext_url, params, auth_token)
+    expected = compute_twilio_signature(ext_url, params, effective_token)
     if not hmac.compare_digest(sig, expected):
         # Also test direct request.url in case proxy headers differ
-        direct_expected = compute_twilio_signature(str(request.url), params, auth_token)
+        direct_expected = compute_twilio_signature(str(request.url), params, effective_token)
         if not hmac.compare_digest(sig, direct_expected):
             raise HTTPException(status_code=403, detail="Invalid Twilio webhook signature")
 
@@ -256,6 +268,7 @@ async def save_transcript(request: Request, central_db: Session = Depends(get_ce
     try:
         if org_id is None:
             raise HTTPException(status_code=404, detail="Call session not found")
+        _verify_twilio_request(request, {k: str(v) for k, v in body.items()}, auth_token)
 
         message = {
             "timestamp": body.get("timestamp") or _iso_now(),

@@ -313,10 +313,16 @@ class Settings(BaseSettings):
     EMAIL_REMINDER_TEMPLATE: str = "appointment_reminder"
 
     # ------------------------------------------------------------------
+    # Database & Privileged Provisioning
+    # ------------------------------------------------------------------
+    PROVISIONING_DATABASE_URL: Optional[str] = None
+
+    # ------------------------------------------------------------------
     # Webhook security
     # ------------------------------------------------------------------
     WEBHOOK_VALIDATION_ENABLED: bool = True
     WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS: int = 300
+    TWILIO_ENABLED: bool = False
     TWILIO_VALIDATE_SIGNATURE: bool = True
 
     # ------------------------------------------------------------------
@@ -405,8 +411,11 @@ class Settings(BaseSettings):
         if self.WEBHOOK_VALIDATION_ENABLED:
             if not self.WHATSAPP_VERIFY_TOKEN:
                 missing.append("WHATSAPP_VERIFY_TOKEN")
-            if not self.TWILIO_AUTH_TOKEN and self.TWILIO_VALIDATE_SIGNATURE:
-                missing.append("TWILIO_AUTH_TOKEN")
+            if self.TWILIO_ENABLED and self.TWILIO_VALIDATE_SIGNATURE:
+                if not self.TWILIO_ACCOUNT_SID:
+                    missing.append("TWILIO_ACCOUNT_SID")
+                if not self.TWILIO_AUTH_TOKEN:
+                    missing.append("TWILIO_AUTH_TOKEN")
 
         if missing:
             raise RuntimeError(

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db
 from src.models.user import User
 from src.models.workflow import Workflow, WorkflowExecutionLog
 
@@ -92,7 +92,7 @@ def _get_org_id(user: User) -> int:
 
 @router.get("", response_model=List[WorkflowOut])
 def list_workflows(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """List workflows for current organization. Seeds default templates on first view."""
@@ -127,7 +127,7 @@ def list_workflows(
 @router.post("", response_model=WorkflowOut, status_code=status.HTTP_201_CREATED)
 def create_workflow(
     payload: WorkflowCreatePayload,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Create a new custom workflow."""
@@ -151,7 +151,7 @@ def create_workflow(
 def update_workflow(
     workflow_id: int,
     payload: WorkflowCreatePayload,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Update existing workflow."""
@@ -175,7 +175,7 @@ def update_workflow(
 @router.put("/{workflow_id}/toggle")
 def toggle_workflow(
     workflow_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Toggle workflow active status."""
@@ -191,7 +191,7 @@ def toggle_workflow(
 @router.delete("/{workflow_id}")
 def delete_workflow(
     workflow_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Delete a workflow."""
@@ -206,7 +206,7 @@ def delete_workflow(
 
 @router.get("/logs", response_model=List[WorkflowLogOut])
 def list_workflow_logs(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """List execution history logs for organization workflows."""
@@ -220,7 +220,7 @@ def list_workflow_logs(
 @router.post("/{workflow_id}/test")
 def test_workflow(
     workflow_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Test run a workflow and create an execution log entry."""

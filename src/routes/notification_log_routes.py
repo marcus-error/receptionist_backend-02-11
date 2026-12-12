@@ -14,12 +14,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notification-logs", tags=["Notification Logs"])
 
 
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db
 from src.models.user import User
 
 @router.delete("/clear")
 def clear_notification_logs(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Clear all notification logs (for resetting to pure live logs)."""
@@ -45,7 +45,7 @@ def list_notification_logs(
     search: Optional[str] = Query(None),
     limit: int = Query(100, le=500),
     offset: int = Query(0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(NotificationLog)
@@ -131,7 +131,7 @@ def list_notification_logs(
 @router.post("/{notification_id}/read")
 def mark_notification_as_read(
     notification_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Mark a single notification as read for the authenticated organization."""
@@ -156,7 +156,7 @@ def mark_notification_as_read(
 
 @router.post("/read-all")
 def mark_all_notifications_as_read(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Mark all unread notifications as read for the authenticated organization."""

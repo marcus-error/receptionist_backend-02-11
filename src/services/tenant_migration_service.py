@@ -17,14 +17,16 @@ from src.services.tenant_db_service import tenant_db_manager
 
 logger = logging.getLogger(__name__)
 
-# Ordered to satisfy foreign-key dependencies when inserting with preserved PKs
+# Ordered to satisfy foreign-key dependencies when inserting with preserved PKs:
+# appointments before leads, leads before lead_activities, call_logs after leads
+# (with circular leads.call_log_id linked via transactional deferred update).
 TENANT_SCOPED_TABLES: List[str] = [
     "users",
     "departments",
     "staff",
+    "appointments",
     "leads",
     "lead_activities",
-    "appointments",
     "call_logs",
     "sip_configs",
     "twilio_configs",
@@ -93,8 +95,12 @@ def migrate_organization_to_tenant_db(central_db: Session, org_id: int) -> Dict[
     if not org:
         raise ValueError(f"Organization {org_id} not found in central registry.")
 
-    tenant_db_manager.provision_tenant_database(org, central_db)
-    tenant_db = tenant_db_manager.get_tenant_session(org_id, central_db=central_db)
+    # Provision schema while keeping tenant unavailable (status='migrating') until data migration & verification succeed
+    reg = tenant_db_manager.provision_tenant_database(org, central_db, defer_activation=True)
+    reg.status = "migrating"
+    central_db.commit()
+
+    tenant_db = tenant_db_manager.get_tenant_session(org_id, central_db=central_db, allow_inactive=True)
 
     src_bind = central_db.get_bind()
     dst_bind = tenant_db.get_bind()
@@ -103,7 +109,9 @@ def migrate_organization_to_tenant_db(central_db: Session, org_id: int) -> Dict[
     src_tables = set(src_insp.get_table_names())
     dst_tables = set(dst_insp.get_table_names())
 
-    migrated_counts: Dict[str, Dict[str, int]] = {}
+    migrated_counts: Dict[str, Dict[str, Any]] = {}
+    deferred_lead_call_links: List[tuple] = []
+    source_rows_by_table: Dict[str, List[Dict[str, Any]]] = {}
     try:
         for table in TENANT_SCOPED_TABLES:
             if table not in src_tables or table not in dst_tables:
@@ -123,9 +131,10 @@ def migrate_organization_to_tenant_db(central_db: Session, org_id: int) -> Dict[
 
             col_list = ", ".join(common_cols)
             rows = central_db.execute(
-                text(f"SELECT {col_list} FROM {table} WHERE {where_sql}"),
+                text(f"SELECT {col_list} FROM {table} WHERE {where_sql} ORDER BY id ASC"),
                 {"oid": org_id},
             ).mappings().all()
+            source_rows_by_table[table] = [dict(r) for r in rows]
 
             existing_ids = {
                 r[0]
@@ -136,30 +145,79 @@ def migrate_organization_to_tenant_db(central_db: Session, org_id: int) -> Dict[
             placeholders = ", ".join(f":{c}" for c in common_cols)
             insert_sql = text(f"INSERT INTO {table} ({col_list}) VALUES ({placeholders})")
             for row in rows:
-                if row["id"] in existing_ids:
+                row_dict = dict(row)
+                if table == "leads" and "call_log_id" in row_dict and row_dict["call_log_id"] is not None:
+                    deferred_lead_call_links.append((row_dict["id"], row_dict["call_log_id"]))
+                if row_dict["id"] in existing_ids:
                     continue
-                tenant_db.execute(insert_sql, dict(row))
+                if table == "leads" and "call_log_id" in row_dict and row_dict["call_log_id"] is not None:
+                    row_dict["call_log_id"] = None
+                tenant_db.execute(insert_sql, row_dict)
                 inserted += 1
 
-            tenant_db.commit()
-
-            dst_count = int(
-                tenant_db.execute(
-                    text(f"SELECT COUNT(*) FROM {table} WHERE {where_sql}"),
-                    {"oid": org_id},
-                ).scalar()
-                or 0
+        # Deferred circular FK linking inside the same transaction (without disabling FK checks)
+        for lead_id, call_log_id in deferred_lead_call_links:
+            tenant_db.execute(
+                text("UPDATE leads SET call_log_id = :cid WHERE id = :lid AND organization_id = :oid"),
+                {"cid": call_log_id, "lid": lead_id, "oid": org_id},
             )
+
+        tenant_db.commit()
+
+        # Verify row counts, IDs, tenant ownership, and key relationships
+        for table, src_rows in source_rows_by_table.items():
+            if table == "knowledge_documents" and any("scope" in r for r in src_rows):
+                where_sql = "organization_id = :oid AND (scope IS NULL OR scope != 'superadmin_assistant')"
+            else:
+                where_sql = "organization_id = :oid"
+            dst_rows = tenant_db.execute(
+                text(f"SELECT * FROM {table} WHERE {where_sql} ORDER BY id ASC"),
+                {"oid": org_id},
+            ).mappings().all()
+            dst_by_id = {r["id"]: dict(r) for r in dst_rows}
+            ids_match = all(r["id"] in dst_by_id for r in src_rows) and len(dst_rows) == len(src_rows)
+            ownership_ok = all(int(r.get("organization_id")) == int(org_id) for r in dst_rows)
+            rels_ok = True
+            if table == "leads":
+                for r in src_rows:
+                    dr = dst_by_id.get(r["id"], {})
+                    if dr.get("appointment_id") != r.get("appointment_id") or dr.get("call_log_id") != r.get("call_log_id"):
+                        rels_ok = False
+                        break
+            elif table == "lead_activities":
+                for r in src_rows:
+                    dr = dst_by_id.get(r["id"], {})
+                    if dr.get("lead_id") != r.get("lead_id"):
+                        rels_ok = False
+                        break
+
             migrated_counts[table] = {
-                "source_count": len(rows),
-                "inserted": inserted,
-                "destination_count": dst_count,
-                "verified": len(rows) == dst_count,
+                "source_count": len(src_rows),
+                "inserted": len([r for r in src_rows]),
+                "destination_count": len(dst_rows),
+                "verified": bool(ids_match and ownership_ok and rels_ok),
             }
+
+        all_verified = all(v["verified"] for v in migrated_counts.values())
+        if not all_verified:
+            raise RuntimeError("Tenant migration verification failed (count, ownership, or relationship mismatch).")
+
+        from datetime import datetime, timezone
+        reg.status = "active"
+        reg.last_migrated_at = datetime.now(timezone.utc)
+        central_db.commit()
+    except Exception:
+        tenant_db.rollback()
+        tenant_db_manager.clear_cache(org_id)
+        try:
+            reg.status = "failed"
+            central_db.commit()
+        except Exception:
+            central_db.rollback()
+        raise
     finally:
         tenant_db.close()
 
-    all_verified = all(v["verified"] for v in migrated_counts.values())
     return {
         "organization_id": org_id,
         "all_verified": all_verified,

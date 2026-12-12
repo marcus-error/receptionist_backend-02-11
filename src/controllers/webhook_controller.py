@@ -4,7 +4,7 @@ from fastapi import Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db
 from src.models.user import User
 from src.services.webhook_registry import get_available_events
 from src.services.webhook_service import WebhookService
@@ -35,7 +35,7 @@ def list_webhooks(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> Dict[str, Any]:
     org_id = _get_org_id(current_user)
     return WebhookService(db).list_webhooks(
@@ -51,7 +51,7 @@ def list_webhooks(
 def get_webhook(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).get_webhook(webhook_id, organization_id=org_id)
@@ -60,7 +60,7 @@ def get_webhook(
 def create_webhook(
     payload: WebhookCreate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookWithSecretOut:
     org_id = _get_org_id(current_user) or 1
     return WebhookService(db).create_webhook(payload, organization_id=org_id)
@@ -70,7 +70,7 @@ def update_webhook(
     webhook_id: int,
     payload: WebhookUpdate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).update_webhook(webhook_id, payload, organization_id=org_id)
@@ -79,7 +79,7 @@ def update_webhook(
 def delete_webhook(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> Dict[str, Any]:
     org_id = _get_org_id(current_user)
     return WebhookService(db).delete_webhook(webhook_id, organization_id=org_id)
@@ -88,7 +88,7 @@ def delete_webhook(
 def toggle_webhook(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).toggle_webhook(webhook_id, organization_id=org_id)
@@ -97,7 +97,7 @@ def toggle_webhook(
 def enable_webhook(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).enable_webhook(webhook_id, organization_id=org_id)
@@ -106,7 +106,7 @@ def enable_webhook(
 def disable_webhook(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).disable_webhook(webhook_id, organization_id=org_id)
@@ -115,7 +115,7 @@ def disable_webhook(
 def rotate_secret(
     webhook_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookWithSecretOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).rotate_secret(webhook_id, organization_id=org_id)
@@ -128,7 +128,7 @@ def get_webhook_events() -> List[Dict[str, Any]]:
 
 def get_webhook_stats(
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookStatsOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).get_stats(organization_id=org_id)
@@ -138,7 +138,7 @@ async def send_test(
     webhook_id: int,
     payload: Optional[WebhookTestRequest] = None,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> Dict[str, Any]:
     org_id = _get_org_id(current_user)
     event_name = payload.event if payload else None
@@ -158,7 +158,7 @@ def list_deliveries(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> Dict[str, Any]:
     org_id = _get_org_id(current_user)
     return WebhookService(db).list_deliveries(
@@ -174,7 +174,7 @@ def list_deliveries(
 def get_delivery(
     delivery_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> WebhookDeliveryOut:
     org_id = _get_org_id(current_user)
     return WebhookService(db).get_delivery(delivery_id, organization_id=org_id)
@@ -183,7 +183,7 @@ def get_delivery(
 async def retry_delivery(
     delivery_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
 ) -> Dict[str, Any]:
     org_id = _get_org_id(current_user)
     return await WebhookService(db).retry_delivery(delivery_id, organization_id=org_id)

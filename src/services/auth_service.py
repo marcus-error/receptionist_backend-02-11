@@ -69,8 +69,24 @@ class AuthService:
         )
 
         if created_org is not None:
+            from src.models.tenant_database import TenantDatabase
             from src.services.tenant_db_service import tenant_db_manager
-            tenant_db_manager.provision_tenant_database(created_org, self.db, admin_user=user)
+            try:
+                tenant_db_manager.provision_tenant_database(created_org, self.db, admin_user=user)
+            except Exception as prov_err:
+                try:
+                    self.db.query(UserPermission).filter(UserPermission.user_id == user.id).delete(synchronize_session=False)
+                    self.db.query(User).filter(User.id == user.id).delete(synchronize_session=False)
+                    self.db.query(TenantDatabase).filter(TenantDatabase.organization_id == created_org.id).delete(synchronize_session=False)
+                    self.db.query(Subscription).filter(Subscription.organization_id == created_org.id).delete(synchronize_session=False)
+                    self.db.query(Organization).filter(Organization.id == created_org.id).delete(synchronize_session=False)
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Organization provisioning failed; registration rolled back: {prov_err}",
+                )
             user.organization_name = created_org.name
         else:
             org_row = self.db.query(Organization).filter(Organization.id == organization_id).first()
