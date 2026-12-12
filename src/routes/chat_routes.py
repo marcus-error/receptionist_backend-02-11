@@ -146,16 +146,37 @@ def get_chat_greeting(
 
 
 @router.get("/history/{session_id}")
-def get_chat_history(session_id: str, db: Session = Depends(get_db)):
+def get_chat_history(
+    session_id: str,
+    organization_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
     """
     Retrieve persisted conversation history for a given chat session.
     """
-    messages = (
-        db.query(ConversationMessage)
-        .filter(ConversationMessage.session_id == session_id)
-        .order_by(ConversationMessage.created_at.asc())
-        .all()
-    )
+    from src.services.tenant_db_service import open_org_db_session
+    query_db = db
+    owns_query_db = False
+    if organization_id is not None:
+        try:
+            from src.models.tenant_database import TenantDatabase
+            has_reg = db.query(TenantDatabase).filter(TenantDatabase.organization_id == organization_id).first()
+            if has_reg is not None:
+                query_db = open_org_db_session(organization_id, central_db=db)
+                owns_query_db = True
+        except Exception:
+            query_db = db
+
+    try:
+        messages = (
+            query_db.query(ConversationMessage)
+            .filter(ConversationMessage.session_id == session_id)
+            .order_by(ConversationMessage.created_at.asc())
+            .all()
+        )
+    finally:
+        if owns_query_db:
+            query_db.close()
     if not messages:
         from src.services.booking_state_service import booking_state_service
         session = booking_state_service.get_session(session_id)

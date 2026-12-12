@@ -558,7 +558,9 @@ class AgentEngine:
             booking_session.turn_count += 1
 
         try:
-            db = SessionLocal()
+            from src.services.tenant_db_service import open_org_db_session
+            org_id = getattr(booking_session, "organization_id", None) if booking_session else None
+            db = open_org_db_session(org_id)
             try:
                 svc = CallService(db)
                 # Derive sentiment from emotion label for analytics grouping
@@ -621,7 +623,8 @@ class AgentEngine:
             }
 
         try:
-            db = SessionLocal()
+            from src.services.tenant_db_service import open_org_db_session
+            db = open_org_db_session(organization_id)
             from src.models.conversation_message import ConversationMessage
             msgs = (
                 db.query(ConversationMessage)

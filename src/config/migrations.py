@@ -50,6 +50,8 @@ def _m_0001_initial_tables(target_engine: Engine) -> None:
     from src.models import settings as settings_model, twilio_config, sip_config  # noqa: F401
     from src.models import email_config, whatsapp_config, calendar_config, gemini_account  # noqa: F401
     from src.models import workflow, lead, webhook, audit_log, block_time, tenant_database  # noqa: F401
+    from src.models import crm, conversation_message  # noqa: F401
+    from src.services.reminder_service import Reminder  # noqa: F401
     Base.metadata.create_all(bind=target_engine)
 
 

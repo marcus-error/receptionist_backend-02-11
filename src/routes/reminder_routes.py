@@ -10,7 +10,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, get_tenant_db, resolve_tenant_org_id
+from src.models.appointment import Appointment
 from src.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -25,13 +26,18 @@ def list_reminders(
     channel: Optional[str] = Query(None),
     limit: int = Query(50, le=200),
     offset: int = Query(0),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
-    """List reminders with optional filters."""
+    """List reminders scoped strictly to the authenticated organization's appointments."""
     from src.services.reminder_service import Reminder, ReminderStatus
 
-    q = db.query(Reminder)
+    org_id = resolve_tenant_org_id(current_user)
+    q = (
+        db.query(Reminder)
+        .join(Appointment, Reminder.appointment_id == Appointment.id)
+        .filter(Appointment.organization_id == org_id)
+    )
 
     if appointment_id:
         q = q.filter(Reminder.appointment_id == appointment_id)
@@ -73,12 +79,13 @@ def list_reminders(
 
 @router.post("/process-due")
 def trigger_process_due(
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Manually trigger the reminder worker to process all due reminders right now."""
+    """Manually trigger the reminder worker to process all due reminders for the active tenant."""
     from src.services.reminder_service import ReminderService
-    result = ReminderService(db).process_due()
+    org_id = resolve_tenant_org_id(current_user)
+    result = ReminderService(db).process_due(organization_id=org_id)
     return {
         "message": f"Processed {result['processed']} reminder(s): {result['sent']} sent, {result['failed']} failed.",
         **result,
@@ -88,11 +95,20 @@ def trigger_process_due(
 @router.post("/{reminder_id}/retry")
 def retry_reminder(
     reminder_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Reset a failed reminder so it will be retried on the next worker cycle."""
-    from src.services.reminder_service import ReminderService
+    from src.services.reminder_service import Reminder, ReminderService
+    org_id = resolve_tenant_org_id(current_user)
+    owned = (
+        db.query(Reminder)
+        .join(Appointment, Reminder.appointment_id == Appointment.id)
+        .filter(Reminder.id == reminder_id, Appointment.organization_id == org_id)
+        .first()
+    )
+    if not owned:
+        raise HTTPException(status_code=404, detail="Reminder not found")
     try:
         reminder = ReminderService(db).retry(reminder_id)
         return {
@@ -107,14 +123,17 @@ def retry_reminder(
 @router.post("/appointments/{appointment_id}/create")
 def create_reminders_for_appointment(
     appointment_id: int,
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_tenant_db),
     current_user: User = Depends(get_current_user),
 ):
     """Manually create 24h + 1h reminders for an existing appointment."""
-    from src.models.appointment import Appointment
     from src.services.reminder_service import ReminderService
 
-    appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
+    org_id = resolve_tenant_org_id(current_user)
+    appt = db.query(Appointment).filter(
+        Appointment.id == appointment_id,
+        Appointment.organization_id == org_id,
+    ).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
 

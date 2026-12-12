@@ -265,6 +265,7 @@ class ReminderService:
                             ],
                         },
                     },
+                    organization_id=appointment.organization_id or 1,
                 )
                 if not result:
                     raise ValueError("WhatsApp provider returned an empty response")
@@ -337,15 +338,20 @@ class ReminderService:
 
         raise ValueError(f"Unsupported reminder channel: {reminder.channel}")
 
-    def process_due(self, now: datetime | None = None) -> dict:
+    def process_due(self, now: datetime | None = None, organization_id: int | None = None) -> dict:
         """Process due reminders and persist sent/failed status."""
+        from src.models.appointment import Appointment
         now = now or datetime.now(timezone.utc)
         sent = 0
         failed = 0
 
+        q = self.db.query(Reminder)
+        if organization_id is not None:
+            q = q.join(Appointment, Reminder.appointment_id == Appointment.id).filter(
+                Appointment.organization_id == int(organization_id)
+            )
         due = (
-            self.db.query(Reminder)
-            .filter(
+            q.filter(
                 Reminder.enabled.is_(True),
                 Reminder.status.in_(
                     [ReminderStatus.SCHEDULED, ReminderStatus.FAILED]
@@ -450,14 +456,15 @@ def _appointment_insert_hook(mapper, connection, target):
         logger.debug(f"Async reminder delegation notice for appointment {getattr(target, 'id', None)}: {err}")
 
 
-def schedule_reminders_for_appointment_async(appointment_id: int):
+def schedule_reminders_for_appointment_async(appointment_id: int, organization_id: int | None = None):
     """
     Asynchronously create reminders for an appointment in a background daemon thread.
-    Uses its own isolated database session and never competes with the primary booking transaction.
+    Uses the tenant DB session when provisioned, never competing with the primary booking transaction.
     """
     def _bg_worker():
         t0 = time_module.time()
-        db = SessionLocal()
+        from src.services.tenant_db_service import open_org_db_session
+        db = open_org_db_session(organization_id)
         try:
             from src.models.appointment import Appointment
             appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
@@ -517,16 +524,37 @@ def start_reminder_worker(interval_seconds: int = 60):
         _worker_started = True
 
     def worker():
+        from src.models.tenant_database import TenantDatabase
+        from src.services.tenant_db_service import tenant_db_manager
+
         while True:
             db = None
+            active_org_ids = []
             try:
                 db = SessionLocal()
                 ReminderService(db).process_due()
+                active_org_ids = [
+                    int(r[0])
+                    for r in db.query(TenantDatabase.organization_id).filter(TenantDatabase.status == "active").all()
+                    if r[0] is not None
+                ]
             except Exception:
                 logger.exception("Reminder worker cycle failed")
             finally:
                 if db:
                     db.close()
+
+            for oid in active_org_ids:
+                tdb = None
+                try:
+                    tdb = tenant_db_manager.get_tenant_session(oid)
+                    ReminderService(tdb).process_due(organization_id=oid)
+                except Exception as tenant_err:
+                    logger.debug(f"[REMINDER WORKER] Tenant org_id={oid} skipped: {tenant_err}")
+                finally:
+                    if tdb is not None:
+                        tdb.close()
+
             time_module.sleep(max(30, interval_seconds))
 
     thread = threading.Thread(

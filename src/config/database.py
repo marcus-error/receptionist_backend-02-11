@@ -117,6 +117,8 @@ def init_db() -> None:
     from src.models import audit_log  # noqa: F401
     from src.models import block_time  # noqa: F401
     from src.models import tenant_database  # noqa: F401
+    from src.models import crm, conversation_message  # noqa: F401
+    from src.services.reminder_service import Reminder  # noqa: F401
 
     if getattr(settings, "APP_ENV", "development") == "production":
         from sqlalchemy import text

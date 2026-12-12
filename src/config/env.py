@@ -179,6 +179,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # WhatsApp Cloud API
     # ------------------------------------------------------------------
+    WHATSAPP_ENABLED: bool = False
     WHATSAPP_ACCESS_TOKEN: Optional[str] = None
     WHATSAPP_PHONE_NUMBER_ID: Optional[str] = None
     WHATSAPP_WABA_ID: Optional[str] = None
@@ -409,8 +410,9 @@ class Settings(BaseSettings):
             missing.append("TOKEN_ENCRYPTION_KEY")
 
         if self.WEBHOOK_VALIDATION_ENABLED:
-            if not self.WHATSAPP_VERIFY_TOKEN:
-                missing.append("WHATSAPP_VERIFY_TOKEN")
+            if self.WHATSAPP_ENABLED:
+                if not self.WHATSAPP_VERIFY_TOKEN:
+                    missing.append("WHATSAPP_VERIFY_TOKEN")
             if self.TWILIO_ENABLED and self.TWILIO_VALIDATE_SIGNATURE:
                 if not self.TWILIO_ACCOUNT_SID:
                     missing.append("TWILIO_ACCOUNT_SID")

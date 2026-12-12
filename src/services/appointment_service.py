@@ -439,6 +439,7 @@ class AppointmentService:
         # Prepare payload for background socket & webhook broadcast
         payload_data = {
             "id": appointment.id,
+            "organization_id": appointment.organization_id,
             "customer": appointment.customer,
             "customer_id": appointment.customer_id,
             "phone": appointment.phone,
@@ -453,8 +454,8 @@ class AppointmentService:
 
         # Dispatch reminders, socket events, and webhooks asynchronously in background daemon thread
         def _post_create_background_workers(appt_id: int, pdata: dict, org_id: Optional[int]):
-            from src.config.database import SessionLocal
-            bg_db = SessionLocal()
+            from src.services.tenant_db_service import open_org_db_session
+            bg_db = open_org_db_session(org_id)
             try:
                 from src.services.reminder_service import ReminderService
                 bg_appt = bg_db.query(Appointment).filter(Appointment.id == appt_id).first()

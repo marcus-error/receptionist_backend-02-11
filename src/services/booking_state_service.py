@@ -8610,11 +8610,11 @@ class BookingStateService:
         )
         self.save_session_state(session)
 
-        # Persist conversation turn to conversation_messages table
+        # Persist conversation turn to conversation_messages table in the org's DB
         try:
-            from src.config.database import SessionLocal
             from src.models.conversation_message import ConversationMessage
-            cdb = SessionLocal()
+            from src.services.tenant_db_service import open_org_db_session
+            cdb = open_org_db_session(getattr(session, "organization_id", None))
             try:
                 sid = session.conversation_id or session.call_sid or session.session_id
                 lang_label = getattr(session, "conversation_language", "en")

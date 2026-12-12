@@ -47,6 +47,17 @@ def _default_persistent_tenant_dir() -> Path:
     return (backend_root.parent / "callzenza_tenant_dbs").resolve()
 
 
+def _sanitize_db_error(exc: Exception) -> str:
+    """Strip any URL-embedded credentials before logging or returning an error."""
+    return re.sub(r"://([^:/@\s]+):([^/@\s]+)@", r"://\1:***@", str(exc))
+
+
+def _validate_sql_identifier(identifier: str, label: str = "identifier") -> str:
+    if not identifier or not re.fullmatch(r"[A-Za-z0-9_]+", identifier):
+        raise TenantDatabaseError(f"Unsafe or invalid SQL {label}: {identifier!r}")
+    return identifier
+
+
 def _register_all_models() -> None:
     """Ensure every SQLAlchemy model is registered on Base.metadata before create_all."""
     from src.models import appointment, call_log, knowledge_doc, staff, user  # noqa: F401
@@ -55,7 +66,8 @@ def _register_all_models() -> None:
     from src.models import twilio_config, sip_config  # noqa: F401
     from src.models import email_config, whatsapp_config, calendar_config, gemini_account  # noqa: F401
     from src.models import workflow, lead, webhook, audit_log, block_time  # noqa: F401
-    from src.models import tenant_database  # noqa: F401
+    from src.models import tenant_database, crm, conversation_message  # noqa: F401
+    from src.services.reminder_service import Reminder  # noqa: F401
 
 
 def _configure_sqlite_engine(engine: Engine) -> None:
@@ -149,26 +161,36 @@ class TenantDBManager:
                     except Exception:
                         pass
 
-    def _build_tenant_connection_spec(self, org: Organization) -> dict:
+    def _build_tenant_connection_spec(
+        self,
+        org: Organization,
+        existing_db_name: Optional[str] = None,
+    ) -> dict:
         base_url = settings.DATABASE_URL
         slug = _slugify_org(org.name)
-        db_name = f"callzenza_org_{org.id}_{slug}"
+        default_db_name = f"callzenza_org_{int(org.id)}_{slug}"
+        db_name = (existing_db_name or default_db_name).strip()
 
         if base_url.startswith("sqlite"):
             self._tenant_dir.mkdir(parents=True, exist_ok=True)
-            db_file = (self._tenant_dir / f"org_{org.id}_{slug}.db").resolve()
+            db_filename = db_name if db_name.endswith(".db") else f"org_{int(org.id)}_{slug}.db"
+            db_file = (self._tenant_dir / db_filename).resolve()
             tenant_url = f"sqlite:///{db_file}".replace("\\", "/")
             return {
                 "db_driver": "sqlite",
                 "db_name": db_file.name,
                 "db_host": "localhost",
                 "db_port": None,
-                "db_username": f"tenant_{org.id}",
+                "db_username": f"tenant_{int(org.id)}",
                 "db_password": secrets.token_urlsafe(24),
                 "db_url": tenant_url,
             }
 
-        prov_url = (getattr(settings, "PROVISIONING_DATABASE_URL", None) or "").strip()
+        db_name = _validate_sql_identifier(db_name, "database name")
+        prov_url = (
+            os.environ.get("PROVISIONING_DATABASE_URL", "").strip()
+            or (getattr(settings, "PROVISIONING_DATABASE_URL", None) or "").strip()
+        )
         if not prov_url:
             if getattr(settings, "APP_ENV", "development") == "production":
                 raise TenantDatabaseError(
@@ -178,10 +200,20 @@ class TenantDBManager:
 
         parsed = urlparse(prov_url)
         app_parsed = urlparse(base_url)
+        if not parsed.scheme or not parsed.hostname or not parsed.username:
+            raise TenantDatabaseError("PROVISIONING_DATABASE_URL is invalid or missing connection credentials.")
+
+        app_family = (app_parsed.scheme or parsed.scheme).split("+")[0].lower()
+        prov_family = parsed.scheme.split("+")[0].lower()
+        if app_family != prov_family:
+            raise TenantDatabaseError(
+                f"PROVISIONING_DATABASE_URL dialect '{prov_family}' does not match DATABASE_URL dialect '{app_family}'."
+            )
+
         scheme = app_parsed.scheme or parsed.scheme
         host = app_parsed.hostname or parsed.hostname or "localhost"
         port = app_parsed.port or parsed.port
-        tenant_user = f"cz_org_{org.id}"
+        tenant_user = _validate_sql_identifier(f"cz_org_{int(org.id)}", "tenant username")
         tenant_pass = secrets.token_urlsafe(24)
         enc_user = quote_plus(tenant_user)
         enc_pass = quote_plus(tenant_pass)
@@ -192,6 +224,8 @@ class TenantDBManager:
                 with admin_eng.begin() as conn:
                     conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
                     conn.execute(text(f"CREATE USER IF NOT EXISTS '{tenant_user}'@'%' IDENTIFIED BY :pwd"), {"pwd": tenant_pass})
+                    # Re-sync password safely if user already existed from a partial run or credential mismatch
+                    conn.execute(text(f"ALTER USER '{tenant_user}'@'%' IDENTIFIED BY :pwd"), {"pwd": tenant_pass})
                     conn.execute(
                         text(
                             f"GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES "
@@ -200,7 +234,9 @@ class TenantDBManager:
                     )
                     conn.execute(text("FLUSH PRIVILEGES"))
             except Exception as exc:
-                raise TenantDatabaseError(f"MySQL tenant provisioning failed for org {org.id}: {exc}") from exc
+                raise TenantDatabaseError(
+                    f"MySQL tenant provisioning failed for org {org.id}: {_sanitize_db_error(exc)}"
+                ) from exc
             finally:
                 admin_eng.dispose()
             port_part = f":{port}" if port else ""
@@ -228,9 +264,13 @@ class TenantDBManager:
                 db_exists = conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :d"), {"d": db_name}).first()
                 if not db_exists:
                     conn.execute(text(f'CREATE DATABASE "{db_name}" OWNER "{tenant_user}"'))
+                else:
+                    conn.execute(text(f'ALTER DATABASE "{db_name}" OWNER TO "{tenant_user}"'))
                 conn.execute(text(f'GRANT ALL PRIVILEGES ON DATABASE "{db_name}" TO "{tenant_user}"'))
         except Exception as exc:
-            raise TenantDatabaseError(f"PostgreSQL tenant provisioning failed for org {org.id}: {exc}") from exc
+            raise TenantDatabaseError(
+                f"PostgreSQL tenant provisioning failed for org {org.id}: {_sanitize_db_error(exc)}"
+            ) from exc
         finally:
             admin_eng.dispose()
 
@@ -256,11 +296,12 @@ class TenantDBManager:
         """
         Idempotently provision an isolated database for `org` with explicit
         provisioning -> active / failed state transitions and connectivity verification.
+        Handles partial DB creation, existing DB users, credential mismatches, and retries safely.
         """
         existing = central_db.query(TenantDatabase).filter(
             TenantDatabase.organization_id == org.id
         ).first()
-        if existing and existing.status == "active":
+        if existing and existing.status == "active" and not defer_activation:
             # Verify connectivity before returning existing active record
             try:
                 self.get_tenant_session_factory(org.id, central_db=central_db)
@@ -268,7 +309,39 @@ class TenantDBManager:
             except TenantDatabaseError:
                 self.clear_cache(org.id)
 
-        spec = self._build_tenant_connection_spec(org)
+        spec = None
+        if existing and existing.db_url_encrypted:
+            candidate_url = decrypt_secret(existing.db_url_encrypted) or existing.db_url_encrypted
+            if candidate_url:
+                try:
+                    probe_eng = _build_engine_for_url(candidate_url)
+                    try:
+                        if candidate_url.startswith("sqlite:///"):
+                            if not Path(candidate_url.replace("sqlite:///", "", 1)).exists():
+                                raise TenantDatabaseError("SQLite tenant file missing")
+                        with probe_eng.connect() as conn:
+                            conn.execute(text("SELECT 1"))
+                    finally:
+                        probe_eng.dispose()
+                    spec = {
+                        "db_driver": existing.db_driver,
+                        "db_name": existing.db_name,
+                        "db_host": existing.db_host,
+                        "db_port": existing.db_port,
+                        "db_username": existing.db_username,
+                        "db_password": decrypt_secret(existing.db_password_encrypted) or "",
+                        "db_url": candidate_url,
+                    }
+                except Exception:
+                    self.clear_cache(org.id)
+                    spec = None
+
+        if spec is None:
+            spec = self._build_tenant_connection_spec(
+                org,
+                existing_db_name=existing.db_name if existing else None,
+            )
+
         enc_url = encrypt_secret(spec["db_url"]) or spec["db_url"]
         enc_pass = encrypt_secret(spec["db_password"]) or ""
 
@@ -333,7 +406,9 @@ class TenantDBManager:
                 central_db.commit()
             except Exception:
                 central_db.rollback()
-            raise TenantDatabaseError(f"Failed to provision tenant database for org {org.id}: {exc}") from exc
+            raise TenantDatabaseError(
+                f"Failed to provision tenant database for org {org.id}: {_sanitize_db_error(exc)}"
+            ) from exc
 
         if defer_activation:
             record.status = "provisioning"
@@ -478,3 +553,25 @@ def get_tenant_db_for_org(org_id: int, central_db: Optional[Session] = None) -> 
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Tenant database unavailable for this organization.",
         )
+
+
+def open_org_db_session(org_id: Optional[int], central_db: Optional[Session] = None) -> Session:
+    """
+    Open the authoritative DB session for `org_id`:
+    - If `org_id` has a registered TenantDatabase, strictly open its isolated DB session
+      (raising TenantDatabaseError if inactive/unavailable — never falls back).
+    - If no TenantDatabase record exists yet (legacy unmigrated org or local test DB),
+      return a central SessionLocal().
+    """
+    if org_id is not None and int(org_id) > 0:
+        oid = int(org_id)
+        own_central = central_db is None
+        cdb = central_db or SessionLocal()
+        try:
+            reg = cdb.query(TenantDatabase).filter(TenantDatabase.organization_id == oid).first()
+            if reg is not None:
+                return tenant_db_manager.get_tenant_session(oid, central_db=cdb)
+        finally:
+            if own_central:
+                cdb.close()
+    return SessionLocal()

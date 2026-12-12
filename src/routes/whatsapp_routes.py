@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from src.config.database import get_db
+from src.config.env import settings
 from src.models.whatsapp_config import WhatsAppConfig
 from src.models.appointment import Appointment, AppointmentStatus
 
@@ -105,8 +106,8 @@ def _graph_url(phone_id):
     return f"https://graph.facebook.com/{version}/{phone_id}/messages"
 
 
-def _send(db, payload):
-    config = _config(db)
+def _send(db, payload, organization_id: int = 1):
+    config = _config(db, organization_id=organization_id)
     token, phone_id = _token(config)
 
     # Sanitize recipient phone number for Meta Graph API (digits only)
@@ -518,15 +519,40 @@ def delivery_status(status: Optional[str] = Query(None)):
     }
 
 
+def _is_whatsapp_webhook_enabled() -> tuple[bool, Optional[str], Optional[str]]:
+    """
+    Resolve integration-aware WhatsApp webhook activation and credentials.
+    Returns (is_enabled, verify_token, app_secret).
+    """
+    raw_flag = os.getenv("WHATSAPP_ENABLED")
+    if raw_flag is not None and raw_flag.strip() != "":
+        flag_enabled = raw_flag.strip().lower() in ("1", "true", "yes", "on")
+        explicit_disabled = raw_flag.strip().lower() in ("0", "false", "no", "off")
+    else:
+        flag_enabled = bool(getattr(settings, "WHATSAPP_ENABLED", False))
+        explicit_disabled = False
+
+    verify_token = (os.getenv("WHATSAPP_VERIFY_TOKEN") or "").strip() or None
+    app_secret = (os.getenv("WHATSAPP_APP_SECRET") or getattr(settings, "WHATSAPP_APP_SECRET", None) or "").strip() or None
+
+    if explicit_disabled:
+        return False, verify_token, app_secret
+
+    is_enabled = flag_enabled or bool(verify_token) or bool(app_secret)
+    return is_enabled, verify_token, app_secret
+
+
 @router.get("/webhook")
 def verify_webhook(
     hub_mode: str = Query(..., alias="hub.mode"),
     hub_verify_token: str = Query(..., alias="hub.verify_token"),
     hub_challenge: str = Query(..., alias="hub.challenge"),
 ):
-    expected = (os.getenv("WHATSAPP_VERIFY_TOKEN") or "").strip()
+    is_enabled, expected, _ = _is_whatsapp_webhook_enabled()
     if not expected:
         raise HTTPException(503, "WhatsApp webhook verification token is not configured")
+    if not is_enabled:
+        raise HTTPException(403, "WhatsApp webhooks are disabled")
     if hub_mode == "subscribe" and expected and hmac.compare_digest(
         hub_verify_token, expected
     ):
@@ -536,7 +562,29 @@ def verify_webhook(
 
 @router.post("/webhook")
 async def whatsapp_webhook(request: Request):
-    body = await request.json()
+    is_enabled, verify_token, app_secret = _is_whatsapp_webhook_enabled()
+    if not is_enabled or (not verify_token and not app_secret):
+        raise HTTPException(403, "WhatsApp webhooks are disabled")
+
+    raw_body = await request.body()
+    if app_secret:
+        sig_header = (
+            request.headers.get("x-hub-signature-256")
+            or request.headers.get("X-Hub-Signature-256")
+            or ""
+        ).strip()
+        if not sig_header.startswith("sha256="):
+            raise HTTPException(403, "Missing or invalid X-Hub-Signature-256 header")
+        expected_sig = "sha256=" + hmac.new(
+            app_secret.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig_header, expected_sig):
+            raise HTTPException(403, "Invalid WhatsApp webhook signature")
+
+    try:
+        body = json.loads(raw_body.decode("utf-8") or "{}") if raw_body else {}
+    except Exception:
+        raise HTTPException(400, "Invalid JSON payload")
 
     # Meta sends message statuses under entry[].changes[].value.statuses[].
     # Failed messages are explicitly preserved in the response for callers
