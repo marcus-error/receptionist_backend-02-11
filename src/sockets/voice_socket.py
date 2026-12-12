@@ -274,20 +274,30 @@ def _authenticate_ws_token(token: Optional[str], query_org_id: Optional[str] = N
             user_id = payload.get("sub")
             db_auth = SessionLocal()
             try:
+                from src.models.organization import Organization
                 user = db_auth.query(User).filter(User.id == int(user_id), User.is_active == 1).first()
                 if user:
                     if user.role == "super_admin":
                         if query_org_id:
                             try:
-                                return int(query_org_id)
+                                target_oid = int(query_org_id)
+                                org = db_auth.query(Organization).filter(Organization.id == target_oid).first()
+                                if org and org.status != "suspended":
+                                    return target_oid
+                                return None
                             except (ValueError, TypeError):
                                 return None
                         return user.organization_id
-                    return user.organization_id
+                    if not user.organization_id:
+                        return None
+                    org = db_auth.query(Organization).filter(Organization.id == int(user.organization_id)).first()
+                    if not org or org.status == "suspended":
+                        return None
+                    return int(user.organization_id)
             finally:
                 db_auth.close()
         elif payload and "organization_id" in payload:
-            return payload.get("organization_id")
+            return int(payload.get("organization_id"))
     except Exception as auth_err:
         logger.warning(f"[VOICE WS AUTH] Token validation failed: {auth_err}")
     return None
@@ -324,7 +334,7 @@ def _resolve_and_validate_active_doc(org_id: Optional[int]) -> tuple[Optional[Kn
     """
     if org_id is None:
         return None, None
-    db = SessionLocal()
+    db = rag_service._open_org_db(org_id)
     try:
         doc = db.query(KnowledgeDocument).filter(
             KnowledgeDocument.organization_id == org_id,
@@ -597,11 +607,12 @@ async def voice_endpoint(websocket: WebSocket):
     last_processed_hash = None
     last_processed_time = 0.0
 
-    # Resolve tenant organization from token query parameter or explicit organization_id
+    # Resolve tenant organization from token query parameter (never silently fall back to org 1)
     token = websocket.query_params.get("token")
     query_org_id = websocket.query_params.get("organization_id")
     resolved_org_id: Optional[int] = _authenticate_ws_token(token, query_org_id)
-    org_id: Optional[int] = resolved_org_id or 1  # Default to 1 for unauthenticated dev/test connections
+    org_id: Optional[int] = resolved_org_id
+    logger.info(f"[VOICE_TENANT_VALIDATED] session_id={session_id} org_id={org_id}")
 
     # Resolve Active RAG snapshot for this connection
     active_doc, script_meta = _resolve_and_validate_active_doc(org_id)
@@ -756,6 +767,13 @@ async def voice_endpoint(websocket: WebSocket):
                                     org_id = tok_org
                                     resolved_org_id = tok_org
 
+                            if org_id is None:
+                                await websocket.send_json({
+                                    "type": "call_error",
+                                    "message": "Authentication required: valid organization session not found."
+                                })
+                                continue
+
                             active_doc, script_meta = _resolve_and_validate_active_doc(org_id)
                             active_doc_id = str(active_doc.id) if active_doc else None
                             active_doc_title = active_doc.title if active_doc else "No Active Document"
@@ -788,6 +806,14 @@ async def voice_endpoint(websocket: WebSocket):
                                 if tok_org is not None:
                                     org_id = tok_org
                                     resolved_org_id = tok_org
+
+                            if org_id is None:
+                                logger.warning(f"[VOICE WS] start_call rejected: No valid organization_id for session {session_id}")
+                                await websocket.send_json({
+                                    "type": "call_error",
+                                    "message": "Authentication required: valid organization session not found."
+                                })
+                                continue
 
                             # Fetch currently active RAG document from DB to guarantee fresh state
                             active_doc, script_meta = _resolve_and_validate_active_doc(org_id)
@@ -832,6 +858,7 @@ async def voice_endpoint(websocket: WebSocket):
                             else:
                                 booking_session.conversation_language = 'en'
 
+                            already_greeted_ws = bool(getattr(websocket.state, "greeting_sent", False) or text_data.get("is_reconnect"))
                             booking_session.greeting_sent = True
                             booking_session.conversation_started = True
                             booking_session.turn_count = 0
@@ -866,11 +893,20 @@ async def voice_endpoint(websocket: WebSocket):
                                 "has_active": True
                             })
 
+                            if already_greeted_ws:
+                                logger.info(f"[VOICE_GREETING_SKIPPED] session_id={session_id} reason=duplicate_start_or_reconnect")
+                                continue
+
+                            websocket.state.greeting_sent = True
+
                             # Start opening greeting from the active document
                             try:
                                 opening_greeting = rag_service.get_organization_greeting(org_id, document_id=active_doc_id)
                                 if not opening_greeting:
-                                    opening_greeting = f"Good morning! Thank you for calling {b_name or 'our office'}. How may I assist you?"
+                                    opening_greeting = rag_service.build_time_based_greeting(
+                                        organization_id=org_id,
+                                        business_name=b_name,
+                                    )
 
                                 clean_norm = _normalize_speech(opening_greeting)
                                 if clean_norm:
@@ -1457,16 +1493,18 @@ async def voice_endpoint(websocket: WebSocket):
                         )
 
                         doc_title_to_send = active_doc_title
-                        if current_doc_id and org_id is not None:
+                        if current_doc_id and str(current_doc_id) != str(active_doc_id or "") and org_id is not None:
                             try:
-                                _d = SessionLocal()
-                                doc_obj = _d.query(KnowledgeDocument).filter(
-                                    KnowledgeDocument.id == int(current_doc_id),
-                                    KnowledgeDocument.organization_id == org_id
-                                ).first()
-                                if doc_obj:
-                                    doc_title_to_send = doc_obj.title
-                                _d.close()
+                                _d = rag_service._open_org_db(org_id)
+                                try:
+                                    doc_obj = _d.query(KnowledgeDocument).filter(
+                                        KnowledgeDocument.id == int(current_doc_id),
+                                        KnowledgeDocument.organization_id == org_id
+                                    ).first()
+                                    if doc_obj:
+                                        doc_title_to_send = doc_obj.title
+                                finally:
+                                    _d.close()
                             except Exception:
                                 pass
 
@@ -1527,7 +1565,27 @@ async def voice_endpoint(websocket: WebSocket):
                         conversation_state=booking_session.get_state_dict()
                     )
 
-                    for token_chunk in token_stream:
+                    # Bridge synchronous LLM generator onto an async queue so the event loop stays non-blocking
+                    token_q: asyncio.Queue = asyncio.Queue()
+                    _sentinel = object()
+                    _loop = asyncio.get_running_loop()
+
+                    def _pump_llm_tokens():
+                        try:
+                            for _tc in token_stream:
+                                _loop.call_soon_threadsafe(token_q.put_nowait, _tc)
+                        except Exception as _gen_err:
+                            _loop.call_soon_threadsafe(token_q.put_nowait, _gen_err)
+                        finally:
+                            _loop.call_soon_threadsafe(token_q.put_nowait, _sentinel)
+
+                    _pump_task = asyncio.create_task(asyncio.to_thread(_pump_llm_tokens))
+                    while True:
+                        token_chunk = await token_q.get()
+                        if token_chunk is _sentinel:
+                            break
+                        if isinstance(token_chunk, Exception):
+                            raise token_chunk
                         if not token_chunk:
                             continue
 

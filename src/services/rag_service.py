@@ -105,6 +105,26 @@ class RagService:
         self._verified_indexed_docs: set = set()
         logger.info("[RAG SERVICE] ChromaDB Vector Store initialized successfully as primary.")
 
+    def _open_central_db(self):
+        from src.services import tenant_db_service
+        return tenant_db_service.SessionLocal()
+
+    def _open_org_db(self, organization_id: Optional[int] = None):
+        """
+        Opens the isolated tenant database session for `organization_id` when provisioned.
+        Falls back to central SessionLocal only if no TenantDatabase registry row exists
+        (e.g., unprovisioned legacy org 1 or unit tests); fails closed if a provisioned
+        tenant DB is inactive or unreachable.
+        """
+        from src.config.database import SessionLocal
+        if organization_id is None:
+            return SessionLocal()
+        oid = int(organization_id)
+        from src.services.tenant_db_service import get_tenant_db_for_org, tenant_db_manager
+        if tenant_db_manager.has_tenant_database(oid):
+            return get_tenant_db_for_org(oid)
+        return SessionLocal()
+
     def _init_or_repair_collection(self):
         """Returns the primary ChromaDB Vector Store."""
         return chroma_vector_store
@@ -272,7 +292,17 @@ class RagService:
                 for k in keys_to_del:
                     del self._greeting_cache[k]
             if hasattr(self, "_doc_version_cache"):
-                self._doc_version_cache.clear()
+                keys_to_del = [k for k in self._doc_version_cache if str(k).startswith(prefix1) or str(k).startswith(prefix2)]
+                for k in keys_to_del:
+                    del self._doc_version_cache[k]
+            if hasattr(self, "_doc_chunks_cache"):
+                keys_to_del = [k for k in self._doc_chunks_cache if isinstance(k, tuple) and k and str(k[0]) == str(organization_id)]
+                for k in keys_to_del:
+                    del self._doc_chunks_cache[k]
+            if hasattr(self, "_verified_indexed_docs"):
+                keys_to_del = [k for k in self._verified_indexed_docs if str(k).startswith(prefix1) or (isinstance(k, tuple) and k and str(k[0]) == str(organization_id))]
+                for k in keys_to_del:
+                    self._verified_indexed_docs.discard(k)
             if hasattr(self, "_script_metadata_cache"):
                 keys_to_del = [k for k in self._script_metadata_cache if str(k).startswith(prefix1) or str(k).startswith(prefix2)]
                 for k in keys_to_del:
@@ -312,9 +342,8 @@ class RagService:
                 return v
 
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument
-            db = SessionLocal()
+            db = self._open_org_db(organization_id)
             try:
                 q = db.query(KnowledgeDocument)
                 if organization_id is not None:
@@ -368,14 +397,16 @@ class RagService:
 
         if document_id:
             try:
-                from src.config.database import SessionLocal
                 from src.models.knowledge_doc import KnowledgeDocument, KnowledgeDocStatus
-                db_val = SessionLocal()
+                db_val = self._open_org_db(organization_id)
                 try:
+                    q_val = db_val.query(KnowledgeDocument)
+                    if organization_id is not None:
+                        q_val = q_val.filter(KnowledgeDocument.organization_id == int(organization_id))
                     try:
-                        doc_val = db_val.query(KnowledgeDocument).filter(KnowledgeDocument.id == int(document_id)).first()
+                        doc_val = q_val.filter(KnowledgeDocument.id == int(document_id)).first()
                     except ValueError:
-                        doc_val = db_val.query(KnowledgeDocument).filter(KnowledgeDocument.title == str(document_id)).first()
+                        doc_val = q_val.filter(KnowledgeDocument.title == str(document_id)).first()
 
                     if doc_val:
                         # Strict tenant isolation check:
@@ -447,11 +478,10 @@ class RagService:
             except Exception as e_check:
                 logger.warning(f"Error checking specified document {document_id}: {e_check}")
 
-        # Fallback to resolving the active document for the requested tenant from SQLite
+        # Fallback to resolving the active document for the requested tenant from its DB
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument, KnowledgeDocStatus
-            db = SessionLocal()
+            db = self._open_org_db(organization_id)
             try:
                 base_query = db.query(KnowledgeDocument).filter(
                     KnowledgeDocument.ai_usage == "Active",
@@ -462,12 +492,8 @@ class RagService:
                 if organization_id is not None:
                     org_int = int(organization_id)
                     def _query_candidate(q):
-                        # Priority 1: explicitly owned by organization
-                        d = q.filter(KnowledgeDocument.organization_id == org_int).order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc()).first()
-                        if not d and org_int in (1, None):
-                            # Priority 2: default/shared organization document (for default tenant only)
-                            d = q.filter(KnowledgeDocument.organization_id.is_(None), KnowledgeDocument.scope != "superadmin_assistant").order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc()).first()
-                        return d
+                        # Strictly owned by requested organization — never fall back to unassigned/other org docs
+                        return q.filter(KnowledgeDocument.organization_id == org_int).order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc()).first()
 
                     scope_str = str(scope or "").lower()
                     if "outbound" in scope_str:
@@ -553,24 +579,31 @@ class RagService:
         doc_content = ""
 
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument
             from src.models.organization import Organization
-            db = SessionLocal()
-            try:
-                # 1. Fetch organization default name
-                if organization_id is not None:
-                    org = db.query(Organization).filter(Organization.id == int(organization_id)).first()
+            db_org_name = None
+            # 1. Fetch organization fallback name from central registry (used only if Active Script lacks identity)
+            if organization_id is not None:
+                cdb = self._open_central_db()
+                try:
+                    org = cdb.query(Organization).filter(Organization.id == int(organization_id)).first()
                     if org and org.name and org.name.lower() != "default organization":
-                        business_name = org.name
+                        db_org_name = org.name
+                finally:
+                    cdb.close()
 
-                # 2. Fetch document
+            db = self._open_org_db(organization_id)
+            try:
+                # 2. Fetch document strictly scoped by organization_id
                 doc = None
                 if active_doc_id:
+                    q_doc = db.query(KnowledgeDocument)
+                    if organization_id is not None:
+                        q_doc = q_doc.filter(KnowledgeDocument.organization_id == int(organization_id))
                     try:
-                        doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.id == int(active_doc_id)).first()
+                        doc = q_doc.filter(KnowledgeDocument.id == int(active_doc_id)).first()
                     except ValueError:
-                        doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.title == str(active_doc_id)).first()
+                        doc = q_doc.filter(KnowledgeDocument.title == str(active_doc_id)).first()
 
                 if doc:
                     doc_title = doc.title or "Active Script"
@@ -607,27 +640,31 @@ class RagService:
                             best_domain = (b_dom, bk_dom, sc)
                     business_type, booking_type = best_domain[0], best_domain[1]
 
-                    # Extract concise active script behavioral configuration (first ~800 chars, stripped of extra whitespace)
-                    script_instructions = re.sub(r'\s+', ' ', doc_content).strip()[:800]
+                    # Preserve structured active script stages & workflow instructions (up to 3500 chars)
+                    script_instructions = re.sub(r'[ \t]+', ' ', doc_content).strip()[:3500]
 
-                    # Resolve business name from title / content
-                    if "sarans hospital" in content_lower or "sarans hospital" in title_lower:
-                        business_name = "Sarans Hospitals"
-                    elif "aminoid ai" in content_lower or "aminoid ai" in title_lower:
-                        business_name = "Aminoid AI"
-                    elif not business_name:
-                        name_match = re.search(r'(?:Company Name|Business Name|Thank you for calling|Welcome to)\s*[:—\-]?\s*([A-Za-z0-9\s&]{3,40})', doc_content, re.IGNORECASE)
-                        if name_match:
-                            business_name = name_match.group(1).strip().strip(".\r\n")
-                        else:
-                            clean_t = re.sub(r'[_—\-]', ' ', doc_title)
-                            clean_t = re.sub(r'\.(pdf|docx|txt)$', '', clean_t, flags=re.I).strip()
-                            clean_t = re.sub(r'\b(rag|inbound|script|fine tuned|conversation|org\d+)\b', '', clean_t, flags=re.I).strip()
-                            if clean_t and len(clean_t) > 2:
-                                business_name = clean_t.title()
+                    # Resolve business name strictly from Active Script content first, then DB Organization fallback (NEVER from doc_title/filename)
+                    if doc_content:
+                        for _pat in (
+                            r'(?:Company Name|Business Name|Organization Name|Hospital Name)\s*[:—\-]\s*([A-Za-z0-9\s&\'\.\-]{3,50})',
+                            r'(?:ai\s+assistant|assistant|virtual\s+assistant)\s+(?:for|at|of)\s+([A-Z][A-Za-z0-9\s&\'\.\-]+?)(?:\.|\?|\!|,|\s+I can|\s+how may|\s+how can|\n|$)',
+                            r'(?:welcome to|thank you for calling|thanks for calling|you\'ve reached|calling from)\s+([A-Z][A-Za-z0-9\s&\'\.\-]+?)(?:\.|\?|\!|,|\s+how may|\s+how can|\s+thank you|\n|$)',
+                            r'^(?:#+\s*)?([A-Za-z0-9\s&\'\.\-]{3,40}?)\s*(?:[\—\-\|]\s*(?:RAG|INBOUND|OUTBOUND|CONVERSATION|AI SCRIPT|SCRIPT|MASTER FAQ|INFORMATION)|\s+INFORMATION|\s+MASTER FAQ)',
+                        ):
+                            name_match = re.search(_pat, doc_content, re.IGNORECASE | re.MULTILINE)
+                            if name_match:
+                                cand = self._clean_company_display_name(name_match.group(1).strip(".\r\n "))
+                                if cand and not any(w in cand.lower() for w in ("section", "general", "overview", "inbound", "outbound")):
+                                    business_name = cand
+                                    break
 
-                if not business_name:
-                    business_name = "Our Company"
+                if not business_name and db_org_name:
+                    business_name = self._clean_company_display_name(db_org_name)
+
+                if business_name:
+                    business_name = re.sub(r'\bAi\b', 'AI', str(business_name).strip())
+                else:
+                    business_name = ""
 
             finally:
                 db.close()
@@ -789,28 +826,43 @@ class RagService:
             c = re.sub(r'\s+', ' ', c).strip()
             return c
 
-        # 1. Fetch content and doc_title from SQLite for the target document or active script
+        # 1. Fetch content and doc_title from tenant DB for the target document or active script
         target_doc = None
         target_doc_id = document_id or self._resolve_active_document_id(organization_id, scope=scope)
         db_org_name = ""
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument
             from src.models.organization import Organization
-            db = SessionLocal()
-            try:
-                if target_doc_id:
-                    try:
-                        d_num = int(target_doc_id)
-                        target_doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.id == d_num).first()
-                    except ValueError:
-                        target_doc = db.query(KnowledgeDocument).filter(KnowledgeDocument.title == str(target_doc_id)).first()
-
-                # Also inspect database Organization.name
-                if organization_id:
-                    org = db.query(Organization).filter(Organization.id == int(organization_id)).first()
+            if organization_id is not None:
+                cdb = self._open_central_db()
+                try:
+                    org = cdb.query(Organization).filter(Organization.id == int(organization_id)).first()
                     if org and org.name and org.name.strip().lower() not in {"default organization", "organization", "company", "business", "unknown", "none"}:
                         db_org_name = _clean_biz_name(org.name)
+                finally:
+                    cdb.close()
+
+            db = self._open_org_db(organization_id)
+            try:
+                if target_doc_id:
+                    q_bname = db.query(KnowledgeDocument)
+                    if organization_id is not None:
+                        q_bname = q_bname.filter(KnowledgeDocument.organization_id == int(organization_id))
+                    try:
+                        d_num = int(target_doc_id)
+                        target_doc = q_bname.filter(KnowledgeDocument.id == d_num).first()
+                    except ValueError:
+                        target_doc = q_bname.filter(KnowledgeDocument.title == str(target_doc_id)).first()
+                elif organization_id is not None:
+                    target_doc = (
+                        db.query(KnowledgeDocument)
+                        .filter(
+                            KnowledgeDocument.organization_id == int(organization_id),
+                            KnowledgeDocument.ai_usage == "Active",
+                        )
+                        .order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id.desc())
+                        .first()
+                    )
             finally:
                 db.close()
         except Exception as e:
@@ -833,79 +885,21 @@ class RagService:
         if not content and organization_id:
             content = self.get_organization_master_context(organization_id, document_id=document_id, scope=scope) or ""
 
-        # 2. Check explicit metadata fields in content
+        # 2. Extract company identity from Active Script content FIRST (NEVER doc_title/filename)
         if content:
-            m_meta = re.search(
+            for _pat in (
                 r'(?:Company\s*/\s*Organization Name|Organization Name|Business Name|Company Name|Hospital Name|Clinic Name|Salon Name|School Name|Restaurant Name|Hotel Name|Agency Name|Firm Name)(?:\s*:|\s*\n+)\s*([^\n\r]+)',
-                content,
-                re.IGNORECASE
-            )
-            if m_meta:
-                cand = _clean_biz_name(m_meta.group(1))
-                if len(cand) > 2 and cand.lower() not in ("unknown", "n/a", "none", "our team"):
-                    return cand
-
-            # 3. Check assistant patterns e.g. "AI assistant for Aminoid AI" or "the Aminoid AI assistant"
-            m_asst = re.search(
                 r'(?:ai\s+assistant|assistant|virtual\s+assistant)\s+(?:for|at|of)\s+([A-Z][A-Za-z0-9\s&\'\.\-]+?)(?:\.|\?|\!|,|\s+I can|\s+how may|\s+how can|\n|$)',
-                content
-            )
-            if m_asst:
-                cand = _clean_biz_name(m_asst.group(1))
-                if len(cand) > 2 and cand.lower() not in ("our team", "the company", "the team", "us"):
-                    return cand
+                r'(?:welcome to|thank you for calling|thanks for calling|you\'ve reached|calling from)\s+([A-Z][A-Za-z0-9\s&\'\.\-]+?)(?:\.|\?|\!|,|\s+how may|\s+how can|\s+thank you|\n|$)',
+                r'^(?:#+\s*)?([A-Za-z0-9\s&\'\.\-]{3,40}?)\s*(?:[\—\-\|]\s*(?:RAG|INBOUND|OUTBOUND|CONVERSATION|AI SCRIPT|SCRIPT|MASTER FAQ|INFORMATION)|\s+INFORMATION|\s+MASTER FAQ)',
+            ):
+                m_meta = re.search(_pat, content, re.IGNORECASE | re.MULTILINE)
+                if m_meta:
+                    cand = self._clean_company_display_name(_clean_biz_name(m_meta.group(1)))
+                    if cand and len(cand) > 2 and not any(w in cand.lower() for w in ("section", "general", "overview", "inbound", "outbound")):
+                        return cand
 
-            # 4. Check welcome/thank you patterns e.g. "Welcome to Sarans Hospitals"
-            m_welcome = re.search(
-                r'(?:welcome to|thank you for calling|thanks for calling)\s+([A-Z][A-Za-z0-9\s&\'\.\-]+?)(?:\.|\?|\!|,|\s+how may|\s+how can|\s+thank you|\n|$)',
-                content,
-                re.IGNORECASE
-            )
-            if m_welcome:
-                cand = _clean_biz_name(m_welcome.group(1))
-                if len(cand) > 2 and cand.lower() not in ("our team", "the company", "the team", "the call", "us", "doctor", "dr."):
-                    return cand
-
-            # 5. Check header block e.g. "SARANS HOSPITALS — RAG-STRUCTURED INBOUND AI SCRIPT"
-            m_hdr = re.search(
-                r'^(?:#+\s*)?([A-Za-z0-9\s&\'\.\-]{3,40}?)\s*(?:[\—\-\|]\s*(?:RAG|INBOUND|OUTBOUND|CONVERSATION|AI SCRIPT|SCRIPT|MASTER FAQ|INFORMATION)|\s+INFORMATION|\s+MASTER FAQ|\n+(?:OUTBOUND|INBOUND)?\s*RAG\s+SCRIPT)',
-                content,
-                re.MULTILINE | re.IGNORECASE
-            )
-            if m_hdr:
-                cand = _clean_biz_name(m_hdr.group(1))
-                if len(cand) > 2 and not any(w in cand.lower() for w in ["section", "general", "overview", "inbound", "outbound", "script"]):
-                    return cand
-
-        # 6. Extract clean business name from document title
-        if doc_title:
-            title_clean = re.sub(r'\.(pdf|docx|txt|doc|csv)$', '', doc_title, flags=re.IGNORECASE)
-            title_clean = re.sub(r'^(?:master_rag_knowledge_base_|rag_knowledge_base_|knowledge_base_|master_rag_|rag_)', '', title_clean, flags=re.IGNORECASE)
-            title_clean = re.sub(r'\s*\(\d+\)', '', title_clean)
-            title_clean = re.sub(r'\b\d+\b', '', title_clean)
-            keywords_to_remove = [
-                r'inbound\s+rag\s+conversation\s+script',
-                r'rag\s+inbound\s+script\s+fine\s+tuned',
-                r'telesales\s+walkin\s+recruitment',
-                r'inbound\s+script',
-                r'outbound\s+rag\s+script',
-                r'outbound\s+script',
-                r'receptionist\s+rag\s+formatted',
-                r'receptionist\s+script',
-                r'rag\s+script',
-                r'conversation\s+script',
-                r'script',
-                r'rag'
-            ]
-            t = title_clean.replace('_', ' ').strip()
-            for kw in keywords_to_remove:
-                t = re.sub(kw, '', t, flags=re.IGNORECASE).strip()
-            t = re.sub(r'[-—–]', '', t).strip()
-            cand = _clean_biz_name(t)
-            if len(cand) > 2 and not any(w in cand.lower() for w in ["simple english", "knowledge base", "document", "test"]):
-                return cand
-
-        # 7. Fallback to database Organization.name
+        # 3. Fallback to configured database Organization.name only if Active Script lacks identity
         if db_org_name:
             return db_org_name
 
@@ -1088,27 +1082,56 @@ class RagService:
         return ""
 
     @staticmethod
-    def _get_time_aware_greeting_prefix(organization_id: Optional[int] = None) -> str:
-        """Returns 'Good morning', 'Good afternoon', or 'Good evening' based on
-        the organization's timezone or IST (UTC+5:30) as standard.
-        Strict time rules:
-        - Good morning:   5:00 AM to 11:59 AM (05:00 - 11:59)
-        - Good afternoon: 12:00 PM to 4:59 PM (12:00 - 16:59)
-        - Good evening:   5:00 PM to 4:59 AM (17:00 - 04:59)
+    def _clean_company_display_name(name: Optional[str]) -> str:
+        """Normalizes a configured company display name and rejects placeholders/filenames/script IDs."""
+        if not name:
+            return ""
+        cand = str(name).strip()
+        if not cand:
+            return ""
+        low = cand.lower()
+        if low in {
+            "default organization", "organization", "company", "business",
+            "unknown", "none", "our team", "our company", "us", "n/a",
+        }:
+            return ""
+        if re.search(r'\.(?:pdf|docx|txt|doc|csv)\b', cand, re.IGNORECASE):
+            return ""
+        if re.search(r'\bscript\d*\b', cand, re.IGNORECASE):
+            return ""
+        if cand.isupper():
+            cand = cand.title()
+        cand = re.sub(r'\bAi\b', 'AI', cand)
+        return re.sub(r'\s+', ' ', cand).strip()
+
+    @staticmethod
+    def _get_time_aware_greeting_prefix(
+        organization_id: Optional[int] = None,
+        now_dt: Optional[Any] = None,
+        timezone_name: Optional[str] = None,
+    ) -> str:
+        """Returns 'Good morning', 'Good afternoon', 'Good evening', or 'Good night'
+        based on the local time in the configured business/tenant timezone.
+        Time rules:
+        - 05:00-11:59: Good morning
+        - 12:00-16:59: Good afternoon
+        - 17:00-20:59: Good evening
+        - 21:00-04:59: Good night
         """
         try:
             import datetime as _dt
             from zoneinfo import ZoneInfo
             from src.config.env import settings
 
-            tz_name = getattr(settings, "BUSINESS_TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata"
-            try:
-                tz = ZoneInfo(tz_name)
-                now_dt = _dt.datetime.now(tz)
-            except Exception:
-                utc_now = _dt.datetime.now(_dt.timezone.utc)
-                ist_offset = _dt.timedelta(hours=5, minutes=30)
-                now_dt = utc_now + ist_offset
+            if now_dt is None:
+                tz_name = timezone_name or getattr(settings, "BUSINESS_TIMEZONE", "Asia/Kolkata") or "Asia/Kolkata"
+                try:
+                    tz = ZoneInfo(tz_name)
+                    now_dt = _dt.datetime.now(tz)
+                except Exception:
+                    utc_now = _dt.datetime.now(_dt.timezone.utc)
+                    ist_offset = _dt.timedelta(hours=5, minutes=30)
+                    now_dt = utc_now + ist_offset
 
             now_hour = now_dt.hour
             if 5 <= now_hour < 12:
@@ -1120,27 +1143,66 @@ class RagService:
         except Exception:
             return "Good morning"
 
+    def build_time_based_greeting(
+        self,
+        organization_id: Optional[int] = None,
+        business_name: Optional[str] = None,
+        scope: Optional[str] = None,
+        now_dt: Optional[Any] = None,
+        timezone_name: Optional[str] = None,
+    ) -> str:
+        """Builds the canonical single time-based greeting using the DB-backed company display name."""
+        time_prefix = self._get_time_aware_greeting_prefix(
+            organization_id=organization_id,
+            now_dt=now_dt,
+            timezone_name=timezone_name,
+        )
+        company = self._clean_company_display_name(business_name)
+        if not company and organization_id is not None:
+            company = self._clean_company_display_name(
+                self.get_organization_name(organization_id=organization_id, scope=scope)
+            )
+        if company:
+            return f"{time_prefix}. Thank you for calling {company}. How may I assist you?"
+        return f"{time_prefix}. How may I assist you?"
+
+    def build_closing_message(
+        self,
+        organization_id: Optional[int] = None,
+        business_name: Optional[str] = None,
+        lang: str = "en",
+    ) -> str:
+        """Builds the canonical closing message using the DB-backed company display name."""
+        company = self._clean_company_display_name(business_name)
+        if not company and organization_id is not None:
+            company = self._clean_company_display_name(
+                self.get_organization_name(organization_id=organization_id)
+            )
+        if lang in ("ta", "tanglish", "ta_mix"):
+            if company:
+                return f"ரொம்ப நன்றி! {company}-ஐ அழைத்தமைக்கு நன்றி. Have a great day!"
+            return "ரொம்ப நன்றி! அழைத்தமைக்கு நன்றி. Have a great day!"
+        if lang == "hi":
+            if company:
+                return f"Bahut dhanyawad! {company} me call karne ke liye shukriya. Aapka din shubh ho, namaste!"
+            return "Bahut dhanyawad! Call karne ke liye shukriya. Aapka din shubh ho, namaste!"
+        if company:
+            return f"Thank you for calling {company}. Have a great day!"
+        return "Thank you for calling. Have a great day!"
+
     @classmethod
     def _condense_to_short_greeting(cls, greeting: str, resolved_org: str = "", time_prefix: str = "Good morning", scope: Optional[str] = None) -> str:
         """
         Distills and shapes a crisp, natural, professional 1-sentence opening.
-        Strict Rules:
-        - Inbound calls ALWAYS use: "Good [time of day]! Thank you for calling [Organisation Name]. How may I assist you?"
-        - Never generate phrases like "This is [Org] calling", "I'm calling from...", "I am calling on behalf of...".
-        - Outbound calls preserve customer confirmation ("Good [time]. Am I speaking with...").
+        - Standard greeting: "Good [morning/afternoon/evening/night]. You've reached [Company]. How may I assist you?"
+        - Outbound calls with explicit customer confirmation preserve "Am I speaking with ...?".
         """
         import re as _re
         g = cls._clean_spoken_text(greeting or "").strip()
         scope_str = str(scope or "").lower()
         is_outbound = "outbound" in scope_str
 
-        if not resolved_org or resolved_org.strip().lower() in ("default organization", "unknown", "none", "us"):
-            resolved_org = "our team"
-        elif resolved_org.isupper():
-            resolved_org = resolved_org.title()
-
-        if resolved_org:
-            resolved_org = _re.sub(r'\bAi\b', 'AI', resolved_org)
+        clean_org = cls._clean_company_display_name(resolved_org)
 
         if is_outbound:
             m_cust = _re.search(r'(am i speaking with\s+[^?]+(?:\?|$))', g, _re.IGNORECASE)
@@ -1150,12 +1212,12 @@ class RagService:
                     cust_q += "?"
                 cust_q = cust_q[0].upper() + cust_q[1:]
                 return f"{time_prefix}. {cust_q}"
-            if resolved_org != "our team":
-                return f"{time_prefix}. This is {resolved_org} calling. How may I assist you?"
-            return f"{time_prefix}. This is our team calling. How may I assist you?"
 
-        # Inbound call: Always use "Thank you for calling [Organisation Name]"
-        return f"{time_prefix}! Thank you for calling {resolved_org}. How may I assist you?"
+        # Strict short greeting: NEVER read Active Script introduction, assistant name (MURI),
+        # product/service lists, or customer name prompts as the initial greeting.
+        if clean_org:
+            return f"{time_prefix}. Thank you for calling {clean_org}. How may I assist you?"
+        return f"{time_prefix}. How may I assist you?"
 
     @classmethod
     def _apply_time_aware_prefix(cls, greeting: str, org_name: str = "", organization_id: Optional[int] = None, scope: Optional[str] = None, short: bool = True) -> str:
@@ -1214,10 +1276,11 @@ class RagService:
         if short:
             return cls._condense_to_short_greeting(g, resolved_org=resolved_org, time_prefix=time_prefix, scope=scope)
 
-        # Non-condensed raw preservation (for testing raw extraction only when short=False explicitly passed)
-        if is_outbound:
-            return f"{time_prefix}. This is {resolved_org} calling. How may I assist you?"
-        return f"{time_prefix}! Thank you for calling {resolved_org}. How may I assist you?"
+        # Non-condensed preservation
+        clean_org = cls._clean_company_display_name(resolved_org)
+        if clean_org:
+            return f"{time_prefix}. Thank you for calling {clean_org}. How may I assist you?"
+        return f"{time_prefix}. How may I assist you?"
 
     def extract_short_greeting(
         self,
@@ -1262,24 +1325,18 @@ class RagService:
                 if len(cand) > 2 and not any(w in cand.lower() for w in ["section", "general", "overview"]):
                     org_name = cand
 
-        # 3. Try clean doc title
-        if not org_name and doc_title:
-            cand = re.sub(r'\.(pdf|docx|txt|doc|csv)$', '', doc_title, flags=re.IGNORECASE)
-            cand = re.sub(r'^(?:master_rag_|rag_|knowledge_base_)', '', cand, flags=re.IGNORECASE)
-            cand = re.sub(r'(_receptionist)?(_rag)?(_formatted)?(_script)?$', '', cand, flags=re.IGNORECASE)
-            cand = cand.replace('_', ' ').strip().title()
-            if len(cand) > 2:
-                org_name = cand
-
-        if not org_name:
-            org_name = "our team"
-
-        scope_str = str(scope or "").lower()
-        time_prefix = self._get_time_aware_greeting_prefix(organization_id=organization_id)
-        if "outbound" in scope_str:
-            return f"{time_prefix}. This is {org_name} calling. How may I assist you?"
+        # 3. Prefer DB organization name (NEVER derive from doc_title/filename)
+        if not org_name and organization_id is not None:
+            org_name = self._clean_company_display_name(
+                self.get_organization_name(organization_id=organization_id, scope=scope)
+            )
         else:
-            return f"{time_prefix}! Thank you for calling {org_name}. How may I assist you?"
+            org_name = self._clean_company_display_name(org_name)
+
+        time_prefix = self._get_time_aware_greeting_prefix(organization_id=organization_id)
+        if org_name:
+            return f"{time_prefix}. You've reached {org_name}. How may I assist you?"
+        return f"{time_prefix}. How may I assist you?"
 
     def get_active_greeting_details(
         self,
@@ -1310,24 +1367,22 @@ class RagService:
         time_prefix = self._get_time_aware_greeting_prefix(organization_id=organization_id)
 
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument, KnowledgeDocStatus
-            db = SessionLocal()
+            db = self._open_org_db(organization_id)
             try:
                 # 1. Explicit document_id requested
                 target_doc = None
                 if document_id:
+                    q_gr = db.query(KnowledgeDocument).filter(
+                        KnowledgeDocument.status.in_([KnowledgeDocStatus.INDEXED, "Indexed", "INDEXED", "indexed"])
+                    )
+                    if organization_id is not None:
+                        q_gr = q_gr.filter(KnowledgeDocument.organization_id == int(organization_id))
                     try:
                         doc_num = int(document_id)
-                        target_doc = db.query(KnowledgeDocument).filter(
-                            KnowledgeDocument.id == doc_num,
-                            KnowledgeDocument.status.in_([KnowledgeDocStatus.INDEXED, "Indexed", "INDEXED", "indexed"])
-                        ).first()
+                        target_doc = q_gr.filter(KnowledgeDocument.id == doc_num).first()
                     except ValueError:
-                        target_doc = db.query(KnowledgeDocument).filter(
-                            KnowledgeDocument.title == str(document_id),
-                            KnowledgeDocument.status.in_([KnowledgeDocStatus.INDEXED, "Indexed", "INDEXED", "indexed"])
-                        ).first()
+                        target_doc = q_gr.filter(KnowledgeDocument.title == str(document_id)).first()
 
                     if target_doc:
                         # Tenant isolation check
@@ -1348,20 +1403,7 @@ class RagService:
 
                     if organization_id is not None:
                         org_int = int(organization_id)
-                        has_own_doc = db.query(KnowledgeDocument).filter(
-                            KnowledgeDocument.organization_id == org_int,
-                            KnowledgeDocument.ai_usage == "Active",
-                            KnowledgeDocument.status.in_([KnowledgeDocStatus.INDEXED, "Indexed", "INDEXED", "indexed"])
-                        ).first()
-                        if has_own_doc:
-                            base_q = base_q.filter(KnowledgeDocument.organization_id == org_int)
-                        elif org_int in (1, None):
-                            base_q = base_q.filter(
-                                (KnowledgeDocument.organization_id == org_int) |
-                                (KnowledgeDocument.organization_id.is_(None) & (KnowledgeDocument.scope != "superadmin_assistant"))
-                            )
-                        else:
-                            base_q = base_q.filter(KnowledgeDocument.organization_id == org_int)
+                        base_q = base_q.filter(KnowledgeDocument.organization_id == org_int)
                     else:
                         base_q = base_q.filter(
                             KnowledgeDocument.organization_id.is_(None),
@@ -1468,8 +1510,10 @@ class RagService:
                 is_kannada = bool(re.search(r'[ಀ-೿]', raw_greeting))
                 greeting_lang = "ta" if is_tamil else ("hi" if is_hindi else ("te" if is_telugu else ("kn" if is_kannada else "en")))
 
-                # Cache key strictly incorporates organization_id, active_script_id, script_version, greeting_language, time_prefix, and short format
-                cache_key = f"org_{organization_id}_script_{active_script_id}_ver_{script_version}_lang_{greeting_lang}_time_{time_prefix}_short_{short}"
+                import hashlib as _hashlib
+                content_sig = _hashlib.md5(raw_content[:500].encode("utf-8", errors="ignore")).hexdigest()[:8]
+                # Cache key strictly incorporates organization_id, active_script_id, script_version, content_sig, greeting_language, time_prefix, short, and format version
+                cache_key = f"org_{organization_id}_script_{active_script_id}_ver_{script_version}_sig_{content_sig}_lang_{greeting_lang}_time_{time_prefix}_short_{short}_fmt_short_v2"
 
                 if cache_key in self._greeting_cache:
                     res = dict(self._greeting_cache[cache_key])
@@ -1599,9 +1643,8 @@ class RagService:
             # Only query Staff database table if organization_id is provided and no specific document filter is active
             if not document_id and organization_id is not None:
                 try:
-                    from src.config.database import SessionLocal
                     from src.models.staff import Staff
-                    db = SessionLocal()
+                    db = self._open_org_db(organization_id)
                     try:
                         org_id_num = int(organization_id)
                         staff_members = db.query(Staff).filter(Staff.organization_id == org_id_num).all()
@@ -1766,9 +1809,8 @@ class RagService:
         if organization_id is None:
             return ""
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument
-            db = SessionLocal()
+            db = self._open_org_db(organization_id)
             try:
                 doc = db.query(KnowledgeDocument).filter(
                     KnowledgeDocument.organization_id == int(organization_id),
@@ -1883,20 +1925,53 @@ class RagService:
             )
             return cached_ctx
 
-        # Fast in-memory per-active_doc_id chunk cache (< 5ms on repeated turns in same call)
+        # Fast in-memory per-(org_id, active_doc_id) chunk cache (< 5ms on repeated turns in same call)
         if not hasattr(self, "_doc_chunks_cache"):
             self._doc_chunks_cache = {}
-        doc_cache_key = (str(active_doc_id), doc_version) if active_doc_id else None
+        org_scope_key = str(org_id_val) if org_id_val is not None else "super_admin"
+        doc_cache_key = (org_scope_key, str(active_doc_id), doc_version) if active_doc_id else None
         is_mock_collection = getattr(getattr(self.collection, "query", None), "__class__", None).__name__ in ("MagicMock", "AsyncMock")
-        if doc_cache_key and not is_mock_collection:
+
+        if active_doc_id and org_id_val is not None:
+            tenant_where = {"$and": [{"document_id": str(active_doc_id)}, {"organization_id": str(org_id_val)}]}
+        elif active_doc_id and scope == "superadmin_assistant":
+            tenant_where = {"$and": [{"document_id": str(active_doc_id)}, {"organization_id": "super_admin"}]}
+        elif active_doc_id:
+            tenant_where = {"document_id": str(active_doc_id)}
+        elif org_id_val is not None:
+            tenant_where = {"organization_id": str(org_id_val)}
+        elif scope == "superadmin_assistant":
+            tenant_where = {"$and": [{"organization_id": "super_admin"}, {"scope": "superadmin_assistant"}]}
+        else:
+            tenant_where = None
+
+        logger.info(
+            f"[RAG_TENANT_FILTER_APPLIED] organization_id={org_scope_key} "
+            f"active_doc_id={active_doc_id or 'none'} doc_version={doc_version} scope={scope}"
+        )
+
+        if doc_cache_key and tenant_where and not is_mock_collection:
             cached_docs = self._doc_chunks_cache.get(doc_cache_key)
             if cached_docs is None and hasattr(self.collection, "get"):
                 try:
-                    all_doc_data = self.collection.get(where={"document_id": str(active_doc_id)}, include=["documents"])
+                    all_doc_data = self.collection.get(where=tenant_where, include=["documents", "metadatas"])
                     raw_docs = all_doc_data.get("documents") or []
-                    if raw_docs:
-                        self._doc_chunks_cache[doc_cache_key] = raw_docs
-                        cached_docs = raw_docs
+                    raw_metas = all_doc_data.get("metadatas") or [{} for _ in raw_docs]
+                    validated_docs = []
+                    for rd, rm in zip(raw_docs, raw_metas):
+                        rm_dict = rm or {}
+                        if org_id_val is not None and str(rm_dict.get("organization_id", "")).strip() != str(org_id_val):
+                            logger.warning(
+                                f"[CROSS_TENANT_ACCESS_BLOCKED] component=rag_doc_cache expected_org={org_id_val} "
+                                f"chunk_org={rm_dict.get('organization_id')} doc_id={active_doc_id}"
+                            )
+                            continue
+                        if str(rm_dict.get("ai_usage", "Active")).strip().lower() == "inactive":
+                            continue
+                        validated_docs.append(rd)
+                    if validated_docs:
+                        self._doc_chunks_cache[doc_cache_key] = validated_docs
+                        cached_docs = validated_docs
                 except Exception:
                     cached_docs = None
             if cached_docs:
@@ -1920,44 +1995,38 @@ class RagService:
                     )
                     return fast_ctx
 
-        # Verify collection has chunks for active document; if missing, auto-index from SQLite
-        if active_doc_id and str(active_doc_id) not in getattr(self, "_verified_indexed_docs", set()):
+        # Verify collection has chunks for active document (tenant-scoped); if missing, auto-index from tenant DB
+        verified_key = (org_scope_key, str(active_doc_id)) if active_doc_id else None
+        if active_doc_id and tenant_where and verified_key not in getattr(self, "_verified_indexed_docs", set()):
             try:
-                cnt = self.collection.count(where={"document_id": str(active_doc_id)})
+                cnt = self.collection.count(where=tenant_where)
                 if cnt == 0:
-                    from src.config.database import SessionLocal
                     from src.models.knowledge_doc import KnowledgeDocument, KnowledgeDocStatus
                     from src.services.knowledge_service import KnowledgeService
-                    _db = SessionLocal()
+                    _db = self._open_org_db(org_id_val)
                     try:
+                        q_sync = _db.query(KnowledgeDocument)
+                        if org_id_val is not None:
+                            q_sync = q_sync.filter(KnowledgeDocument.organization_id == int(org_id_val))
                         try:
                             _d_id = int(active_doc_id)
-                            _doc = _db.query(KnowledgeDocument).filter(KnowledgeDocument.id == _d_id).first()
+                            _doc = q_sync.filter(KnowledgeDocument.id == _d_id).first()
                         except ValueError:
-                            _doc = _db.query(KnowledgeDocument).filter(KnowledgeDocument.title.ilike(f"%{active_doc_id}%")).first()
+                            _doc = q_sync.filter(KnowledgeDocument.title.ilike(f"%{active_doc_id}%")).first()
                         if _doc and _doc.content and _doc.content.strip():
-                            logger.info(f"[RAG] Auto-indexing active document {_doc.id} ('{_doc.title}') into vector store...")
+                            logger.info(f"[RAG] Auto-indexing active document {_doc.id} (org={org_scope_key}) into vector store...")
                             KnowledgeService(_db)._index_document(_doc, _doc.content)
                     finally:
                         _db.close()
                 if not hasattr(self, "_verified_indexed_docs"):
                     self._verified_indexed_docs = set()
-                self._verified_indexed_docs.add(str(active_doc_id))
+                self._verified_indexed_docs.add(verified_key)
             except Exception as _sync_err:
                 logger.debug(f"[RAG SYNC] Note: {_sync_err}")
 
-        # Vector Store Query with verified active document filter
-        if active_doc_id:
-            where_filter = {"document_id": str(active_doc_id)}
-        elif org_id_val is not None:
-            where_filter = {"organization_id": str(org_id_val)}
-        elif scope == "superadmin_assistant":
-            where_filter = {
-                "$and": [
-                    {"organization_id": "super_admin"},
-                    {"scope": "superadmin_assistant"}
-                ]
-            }
+        # Vector Store Query with verified tenant + active document filter
+        if tenant_where:
+            where_filter = tenant_where
         else:
             return ""
 
@@ -2065,6 +2134,20 @@ class RagService:
                 valid_metas.append(m_dict)
                 valid_dists.append(dist if dist is not None else 0.0)
 
+        logger.info(
+            f"[RAG_RETRIEVAL_RESULTS] organization_id={org_scope_key} doc_id={active_doc_id or 'none'} "
+            f"raw_chunks={len(docs)} accepted_chunks={len(clean_docs)} rejected_chunks={rejected_foreign_context_count}"
+        )
+        logger.info(
+            f"[RAG_CHUNK_OWNERSHIP_VALIDATION] organization_id={org_scope_key} doc_id={active_doc_id or 'none'} "
+            f"passed={len(clean_docs)} blocked={rejected_foreign_context_count}"
+        )
+        if rejected_foreign_context_count > 0:
+            logger.warning(
+                f"[CROSS_TENANT_ACCESS_BLOCKED] component=rag_retrieval organization_id={org_scope_key} "
+                f"doc_id={active_doc_id or 'none'} blocked_chunks={rejected_foreign_context_count}"
+            )
+
         if not clean_docs:
             master_ctx = self.get_organization_master_context(org_id_val, document_id=active_doc_id, scope=scope) if active_doc_id else ""
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
@@ -2161,9 +2244,8 @@ class RagService:
         Strictly isolated: Super Admin scripts are NEVER returned for org queries and vice versa.
         """
         try:
-            from src.config.database import SessionLocal
             from src.models.knowledge_doc import KnowledgeDocument, KnowledgeDocStatus
-            db = SessionLocal()
+            db = self._open_org_db(organization_id)
             try:
                 query = db.query(KnowledgeDocument).filter(
                     KnowledgeDocument.document_type == "SCRIPT",

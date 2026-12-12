@@ -726,6 +726,8 @@ class SipCallSession:
         self.agent_id           = agent_id or "default_receptionist"
         self.active_script_title: Optional[str] = None
         self.active_script_greeting: Optional[str] = None
+        self._greeting_sent: bool = False
+        self._greeting_lock: asyncio.Lock = asyncio.Lock()
         from src.services.rag_service import rag_service
         dir_scope = "outbound" if self.call_type == CallType.OUTBOUND else "inbound"
         script_meta = rag_service.get_active_script_metadata(self.organization_id, document_id=active_script_id, scope=dir_scope)
@@ -1509,16 +1511,41 @@ class SipCallSession:
         self._set_rtp_active_turn(turn_id)
         if prev_turn_id > 0 and prev_turn_id != turn_id:
             self._clear_rtp_queue_for_turn(expected_turn_id=prev_turn_id, reason="new_turn_preemption")
-        prev_is_active = self._is_turn_actively_running_or_playing(prev_turn_id) if prev_turn_id > 0 else bool(
-            self._ai_speaking or (time.monotonic() < getattr(self, "_ai_speaking_until", 0.0))
+        q_bytes_pre = 0
+        pycall_pre = getattr(self, "pyvoip_call", None)
+        if pycall_pre and hasattr(pycall_pre, "RTPClients") and pycall_pre.RTPClients:
+            pmout_pre = getattr(pycall_pre.RTPClients[0], "pmout", None)
+            if pmout_pre is not None:
+                q_bytes_pre = getattr(pmout_pre, "queue_depth_bytes", 0) or 0
+        is_playing_audio = bool(
+            self._ai_speaking
+            or (time.monotonic() < getattr(self, "_ai_speaking_until", 0.0))
+            or q_bytes_pre >= 160
         )
-        if prev_is_active:
+        prev_is_active = self._is_turn_actively_running_or_playing(prev_turn_id) if prev_turn_id > 0 else is_playing_audio
+        if is_playing_audio:
             self._trigger_barge_in(
                 reason=reason,
                 new_turn_id=turn_id,
                 utt_id=utt_id,
                 transcript_preview=transcription,
                 interrupted_turn_id=prev_turn_id if prev_turn_id > 0 else None,
+            )
+        elif prev_is_active and prev_turn_id > 0:
+            self._set_turn_state(prev_turn_id, "CANCELLED_BY_CUSTOMER", reason="superseded_while_generating")
+            self._interrupted_turn_ids.add(prev_turn_id)
+            if getattr(self, "_active_stream_abort", None):
+                try:
+                    self._active_stream_abort.set()
+                except Exception:
+                    pass
+            logger.info(
+                f"[AI_TURN_CANCELLED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={prev_turn_id} new_turn_id={turn_id} reason=superseded_while_generating"
+            )
+            logger.info(
+                f"[AI_TURN_TERMINAL_STATE] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={prev_turn_id} state=CANCELLED_BY_CUSTOMER"
             )
 
         curr_task = self._safe_current_task()
@@ -2917,6 +2944,12 @@ class SipCallSession:
 
         utt_id = metrics.get("utt_id", getattr(self, "_last_utt_id", "utt_?"))
         turn_id = await self._begin_turn_preemption(transcription, metrics, reason="new_customer_turn")
+        resp_id = metrics.get("response_id") or f"resp_{uuid.uuid4().hex[:8]}"
+        metrics["response_id"] = resp_id
+        logger.info(
+            f"[AI_TURN_TASK_CREATED] call_id={self.call_sid} utterance_id={utt_id} "
+            f"turn_id={turn_id} response_id={resp_id}"
+        )
 
         async with self._pipeline_lock:
             if self._is_turn_stale(turn_id):
@@ -2930,8 +2963,10 @@ class SipCallSession:
                 )
                 return
             t_ai_start = time.monotonic()
-            resp_id = metrics.get("response_id") or f"resp_{uuid.uuid4().hex[:8]}"
-            metrics["response_id"] = resp_id
+            logger.info(
+                f"[AI_TURN_PROCESSING_STARTED] call_id={self.call_sid} utterance_id={utt_id} "
+                f"turn_id={turn_id} response_id={resp_id}"
+            )
             logger.info(
                 f"[AI_RESPONSE_PIPELINE_STARTED] call_id={self.call_sid} utterance_id={utt_id} "
                 f"turn_id={turn_id} response_id={resp_id} text='{transcription}'"
@@ -2939,6 +2974,16 @@ class SipCallSession:
             try:
                 await self._run_ai_pipeline_locked(transcription, metrics)
             except asyncio.CancelledError:
+                term_state = "CALL_ENDED" if self.ended else "CANCELLED_BY_CUSTOMER"
+                self._set_turn_state(turn_id, term_state, reason="task_cancelled")
+                logger.info(
+                    f"[AI_TURN_CANCELLED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={resp_id} reason=task_cancelled"
+                )
+                logger.info(
+                    f"[AI_TURN_TERMINAL_STATE] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={resp_id} state={term_state}"
+                )
                 logger.info(
                     f"[TURN_TASK_CANCELLED] call_id={self.call_sid} turn_id={turn_id} "
                     f"active_turn_id={self._active_turn_id} utterance_id={utt_id} response_id={resp_id}"
@@ -2948,6 +2993,11 @@ class SipCallSession:
                     f"turn_id={turn_id} response_id={resp_id} timestamp={time.time():.4f}"
                 )
             except Exception as _pipe_err:
+                self._set_turn_state(turn_id, "FAILED", reason=str(_pipe_err)[:80])
+                logger.info(
+                    f"[AI_TURN_TERMINAL_STATE] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={resp_id} state=FAILED"
+                )
                 logger.error(
                     f"[AI_DISPATCH_FAILED] call_id={self.call_sid} utterance_id={utt_id} "
                     f"turn_id={turn_id} response_id={resp_id} error={_pipe_err}",
@@ -3709,14 +3759,12 @@ class SipCallSession:
                     await self._speak(ack_msg, "follow_up_ack", metrics)
                     return
                 elif not has_new_request and any(w in clean_w for w in ["no", "nope", "nothing", "bye", "goodbye", "thanks", "thank", "thats all"]):
-                    org_title = rag_service.get_organization_name(self.organization_id) or "CallZenza"
                     lang = getattr(self.booking_session, "conversation_language", getattr(self, "current_lang", "en"))
-                    if lang in ("ta", "tanglish", "ta_mix"):
-                        ack_msg = f"ரொம்ப நன்றி! {org_title}-ஐ அழைத்தமைக்கு நன்றி. Have a wonderful day, goodbye!"
-                    elif lang == "hi":
-                        ack_msg = f"Bahut dhanyawad! {org_title} me call karne ke liye shukriya. Aapka din shubh ho, namaste!"
-                    else:
-                        ack_msg = f"You're very welcome! Thank you for calling {org_title}. Have a wonderful day, goodbye!"
+                    ack_msg = rag_service.build_closing_message(
+                        organization_id=self.organization_id,
+                        business_name=getattr(self, "business_name", None),
+                        lang=lang,
+                    )
                     self._call_ending_scheduled = True
                     self.session_history.append({"role": "user", "text": transcription})
                     self.session_history.append({"role": "model", "text": ack_msg})
@@ -3773,8 +3821,12 @@ class SipCallSession:
         if is_closing:
             if not getattr(self, "_call_ending_scheduled", False):
                 self._call_ending_scheduled = True
-                org_title = rag_service.get_organization_name(self.organization_id) or "CallZenza"
-                closing_msg = f"You're very welcome! Thank you for calling {org_title}. Have a wonderful day, goodbye!"
+                lang = getattr(self.booking_session, "conversation_language", getattr(self, "current_lang", "en"))
+                closing_msg = rag_service.build_closing_message(
+                    organization_id=self.organization_id,
+                    business_name=getattr(self, "business_name", None),
+                    lang=lang,
+                )
 
                 self.session_history.append({"role": "user", "text": transcription})
                 self.session_history.append({"role": "model", "text": closing_msg})
@@ -3879,6 +3931,8 @@ class SipCallSession:
 
         # ── Staff Directory Routing (Staff Lookup & Availability Only) ───
         if intent_name in ("staff_lookup", "staff_availability", "doctor_information", "doctor_list", "doctor_by_department"):
+            staff_response = None
+            resolved_staff_id = None
             is_hosp_domain = (self.business_type in ("HOSPITAL", "CLINIC") or self.booking_type == "HOSPITAL_APPOINTMENT")
             _hosp_entity_match = re.search(r'\b([a-zA-Z]+(?:\s+[a-zA-Z]+)?)\s+hospital\b', txt_lower)
             _has_doc_person = bool(re.search(r'\b(?:dr\.?\s+[a-zA-Z]+|doctor\s+[a-zA-Z]+)\b', txt_lower))
@@ -3890,6 +3944,7 @@ class SipCallSession:
                     f"\n  staff_lookup_required=False"
                     f"\n  lookup_reason=BUSINESS_TYPE_SOFTWARE_NO_STAFF_LOOKUP"
                     f"\n  resolved_staff_id=None"
+                    f"\n  fallback_route=ACTIVE_SCRIPT_RAG"
                 )
             elif intent_name == "doctor_information" and (_hosp_entity_match or "branch" in txt_lower) and not _has_doc_person:
                 # Never search hospital/branch names in the staff directory; fall through to RAG_KNOWLEDGE_BASE
@@ -3900,17 +3955,15 @@ class SipCallSession:
                     f"\n  staff_lookup_required=False"
                     f"\n  lookup_reason=HOSPITAL_OR_BRANCH_ENTITY_SKIPPED"
                     f"\n  resolved_staff_id=None"
+                    f"\n  fallback_route=ACTIVE_SCRIPT_RAG"
                 )
             else:
                 t_staff_0 = time.monotonic()
                 org_title = rag_service.get_organization_name(self.organization_id) or "our company"
-                staff_response = None
-                resolved_staff_id = None
                 try:
-                    from src.config.database import SessionLocal
                     from src.services.staff_service import StaffService
                     from src.models.staff import Staff
-                    with SessionLocal() as db:
+                    with rag_service._open_org_db(self.organization_id) as db:
                         staff_svc = StaffService(db)
 
                         if intent_name == "doctor_list":
@@ -4269,6 +4322,10 @@ class SipCallSession:
                 state_payload["resolved_followup_context"] = followup_info["resolved_context"]
             if getattr(self, "script_instructions", ""):
                 state_payload["script_instructions"] = self.script_instructions
+            if getattr(self, "active_script_id", None):
+                state_payload["active_script_id"] = self.active_script_id
+            if getattr(self, "script_version", None):
+                state_payload["script_version"] = self.script_version
             logger.info(
                 f"[FINAL_LLM_PROMPT_VALIDATED] call_id={self.call_sid} utterance_id={utt_id} turn_id={turn_id} "
                 f"response_id={response_id} organization_id={self.organization_id} script_id={self.active_script_id or 'none'} "
@@ -4550,10 +4607,14 @@ class SipCallSession:
                 fb_reply = ""
                 if context and hasattr(ai_service, "generate_response"):
                     try:
-                        cand_fb = await asyncio.to_thread(
-                            ai_service.generate_response,
-                            transcription, context, self.session_history[-4:], intent_name,
-                            "neutral", self.current_lang, self.organization_id, state_payload,
+                        cand_fb = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                ai_service.generate_response,
+                                transcription, context, self.session_history[-4:], intent_name,
+                                "neutral", self.current_lang, self.organization_id, state_payload,
+                                None, call_dir_label, True,
+                            ),
+                            timeout=3.0,
                         )
                         if cand_fb and "I'm here! How can I help" not in cand_fb:
                             fb_reply = cand_fb.strip()
@@ -4566,7 +4627,16 @@ class SipCallSession:
                         fb_reply = "Maaf kijiye, jaankari laane me thodi deri ho rahi hai. Kripya apna sawaal dobara batayein?"
                     else:
                         fb_reply = "I'm having a brief delay retrieving that information. Could you please repeat your question?"
+                metrics["used_fallback"] = True
+                logger.info(
+                    f"[AI_FALLBACK_SPOKEN] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={response_id}"
+                )
                 full_response_parts.append(fb_reply)
+                logger.info(
+                    f"[TTS_RESPONSE_STARTED] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={response_id}"
+                )
                 await self._speak(fb_reply, intent_name, metrics)
 
             # Await remaining playback for all pipelined chunks seamlessly
@@ -4600,7 +4670,16 @@ class SipCallSession:
                             )
 
             if not self._is_turn_stale(turn_id):
-                self._set_turn_state(turn_id, "COMPLETED", reason="pipeline_finished")
+                term_state = "FALLBACK_COMPLETED" if metrics.get("used_fallback") else "COMPLETED"
+                self._set_turn_state(turn_id, term_state, reason="pipeline_finished")
+                logger.info(
+                    f"[AI_TURN_RESPONSE_READY] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={response_id} chars={sum(len(p) for p in full_response_parts)}"
+                )
+                logger.info(
+                    f"[AI_TURN_TERMINAL_STATE] call_id={self.call_sid} utterance_id={utt_id} "
+                    f"turn_id={turn_id} response_id={response_id} state={term_state}"
+                )
                 self._ai_speaking = False
                 self._last_ai_speak_end_time = time.monotonic()
                 self._ai_speaking_until = 0.0
@@ -4894,6 +4973,48 @@ class SipCallSession:
                     f"active_turn_id={getattr(self, '_active_turn_id', 0)} stage=speak_entry"
                 )
             return
+
+        is_initial_greeting = (intent == "greeting") or bool(metrics and metrics.get("is_greeting"))
+
+        # Mandatory pre-TTS response validation gate across all response paths
+        try:
+            import hashlib as _hashlib
+            from src.services.guardrail_service import guardrail_service
+            call_dir_str = "OUTBOUND" if getattr(self, "call_type", None) == CallType.OUTBOUND else "INBOUND"
+            orig_text = text
+            validated_text = guardrail_service.validate_and_sanitize_response(
+                text,
+                call_direction=call_dir_str,
+                org_name=getattr(self, "business_name", "") or "",
+                response_type="INITIAL_GREETING" if is_initial_greeting else None,
+            )
+            if not validated_text or not validated_text.strip():
+                logger.warning(f"[PRE_TTS_GATE_REJECTED] call_id={self.call_sid} turn_id={turn_id} reason=empty_after_sanitization")
+                return
+            text = validated_text.strip()
+            if is_initial_greeting:
+                sel_hash = _hashlib.sha256(orig_text.strip().encode("utf-8")).hexdigest()[:12]
+                val_hash = _hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+                logger.info(
+                    f"\n[INITIAL_GREETING_PASSTHROUGH]"
+                    f"\n  selected_text_hash={sel_hash}"
+                    f"\n  validated_text_hash={val_hash}"
+                    f"\n  unchanged={sel_hash == val_hash}"
+                )
+                logger.info(
+                    f"\n[INITIAL_GREETING_TTS]"
+                    f"\n  call_id={self.call_sid}"
+                    f"\n  organization_id={self.organization_id}"
+                    f"\n  final_text='{text}'"
+                    f"\n  status=READY"
+                )
+                logger.info(
+                    f"\n[SHORT_GREETING_TTS]"
+                    f"\n  final_text='{text}'"
+                    f"\n  status=READY"
+                )
+        except Exception as _gate_err:
+            logger.warning(f"[PRE_TTS_GATE_WARN] call_id={self.call_sid} err={_gate_err}")
 
         async with self._speak_lock:
             if self._is_turn_stale(turn_id):
@@ -5721,142 +5842,171 @@ class SipCallSession:
 
     async def _send_opening_greeting(self):
         greeting_turn_id = None
-        try:
-            self._greeting_task = self._safe_current_task()
-            if getattr(self.booking_session, "greeting_sent", False):
-                logger.info(f"[GREETING_ALREADY_SENT] Greeting already sent for call {self.call_sid}; skipping duplicate.")
-                return
+        if not hasattr(self, "_greeting_lock"):
+            self._greeting_lock = asyncio.Lock()
+        async with self._greeting_lock:
+            try:
+                self._greeting_task = self._safe_current_task()
+                if getattr(self, "_greeting_sent", False) or getattr(self.booking_session, "greeting_sent", False):
+                    logger.info(f"[GREETING_ALREADY_SENT] Greeting already sent for call {self.call_sid}; skipping duplicate.")
+                    return
+                self._greeting_sent = True
+                self.booking_session.greeting_sent = True
+                self.booking_session.conversation_started = True
 
-            if getattr(self, "_turn_counter", 0) == 0:
-                self._turn_counter = 1
-                self._active_turn_id = 1
-            greeting_turn_id = self._active_turn_id
-            self._set_rtp_active_turn(greeting_turn_id)
+                if getattr(self, "_turn_counter", 0) == 0:
+                    self._turn_counter = 1
+                    self._active_turn_id = 1
+                greeting_turn_id = self._active_turn_id
+                self._set_rtp_active_turn(greeting_turn_id)
 
-            call_direction = "OUTBOUND" if self.call_type == CallType.OUTBOUND else "INBOUND"
-            dir_scope = "outbound" if self.call_type == CallType.OUTBOUND else "inbound"
-            doc_to_use = self.active_script_id or self.active_knowledge_id
+                call_direction = "OUTBOUND" if self.call_type == CallType.OUTBOUND else "INBOUND"
+                dir_scope = "outbound" if self.call_type == CallType.OUTBOUND else "inbound"
+                doc_to_use = self.active_script_id or self.active_knowledge_id
 
-            details = rag_service.get_active_greeting_details(
-                organization_id=self.organization_id,
-                document_id=doc_to_use,
-                scope=dir_scope
-            )
-            greeting = details.get("greeting")
-            script_id = details.get("script_id")
-            script_title = details.get("script_title")
-            script_version = details.get("script_version", "v1")
-            business_name = details.get("business_name") or rag_service.get_business_name(self.organization_id, document_id=str(script_id) if script_id else None)
-            extracted_greeting = details.get("extracted_greeting", "")
-            selected_source = details.get("source", "ACTIVE_SCRIPT")
-            cache_hit = details.get("cache_hit", False)
-            greeting_lang = details.get("greeting_language", "en")
-
-            if script_id:
-                self.active_script_id = str(script_id)
-                self.active_script_title = script_title
-                self.active_script_greeting = greeting
-
-            # If no active script exists at all (script_id is None), apply dynamic DB greeting fallback
-            if (not greeting or not greeting.strip()) and script_id is None:
-                greeting = rag_service.extract_short_greeting("", org_name=business_name, organization_id=self.organization_id, scope=dir_scope)
-                selected_source = "DYNAMIC_DB_FALLBACK"
-                extracted_greeting = ""
-                script_version = "db_v1"
-                cache_hit = False
-
-            if not greeting or not greeting.strip():
-                logger.error(
-                    f"\n[GREETING_CONFIG_ERROR]"
-                    f"\n  call_id={self.call_sid}"
-                    f"\n  call_direction={call_direction}"
-                    f"\n  organization_id={self.organization_id}"
-                    f"\n  active_script_id={script_id or 'none'}"
-                    f"\n  active_script_title='{script_title or 'none'}'"
-                    f"\n  error='Active script missing or contains no greeting section. Generic fallback disabled by policy.'"
+                details = rag_service.get_active_greeting_details(
+                    organization_id=self.organization_id,
+                    document_id=doc_to_use,
+                    scope=dir_scope
                 )
-                return
+                greeting = details.get("greeting")
+                script_id = details.get("script_id")
+                script_title = details.get("script_title")
+                script_version = details.get("script_version", "v1")
+                business_name = rag_service._clean_company_display_name(
+                    details.get("business_name") or rag_service.get_business_name(self.organization_id, document_id=str(script_id) if script_id else None)
+                )
+                selected_source = details.get("source", "ACTIVE_SCRIPT")
+                cache_hit = details.get("cache_hit", False)
+                greeting_lang = details.get("greeting_language", "en")
 
-            final_script_id = self.active_script_id or (str(script_id) if script_id else 'none')
-            final_script_title = getattr(self, 'active_script_title', None) or script_title or 'none'
-            final_greeting_text = greeting
-            tts_input_text = greeting
-            utt_id = "utt_greeting"
+                if script_id:
+                    self.active_script_id = str(script_id)
+                    self.active_script_title = script_title
+                    self.active_script_greeting = greeting
 
-            org_name = rag_service.get_organization_name(self.organization_id) or business_name or f"Organization {self.organization_id}"
+                # If no active script exists at all (script_id is None), apply dynamic DB greeting fallback
+                if (not greeting or not greeting.strip()) and script_id is None:
+                    greeting = rag_service.build_time_based_greeting(
+                        organization_id=self.organization_id,
+                        business_name=business_name,
+                        scope=dir_scope,
+                    )
+                    selected_source = "DYNAMIC_DB_FALLBACK"
+                    script_version = "db_v1"
+                    cache_hit = False
 
-            # Mandatory structured logs per specification
-            logger.info(
-                f"\n[ACTIVE_GREETING_CONTEXT]"
-                f"\n  organization_id={self.organization_id}"
-                f"\n  organization_name={org_name}"
-                f"\n  active_script_id={final_script_id}"
-                f"\n  active_script_title='{final_script_title}'"
-                f"\n  script_version={script_version}"
-            )
+                if not greeting or not greeting.strip():
+                    self._greeting_sent = False
+                    self.booking_session.greeting_sent = False
+                    logger.error(
+                        f"\n[GREETING_CONFIG_ERROR]"
+                        f"\n  call_id={self.call_sid}"
+                        f"\n  call_direction={call_direction}"
+                        f"\n  organization_id={self.organization_id}"
+                        f"\n  active_script_id={script_id or 'none'}"
+                        f"\n  active_script_title='{script_title or 'none'}'"
+                        f"\n  error='Active script missing or contains no greeting section. Generic fallback disabled by policy.'"
+                    )
+                    return
 
-            logger.info(
-                f"\n[DYNAMIC_GREETING_SELECTION]"
-                f"\n  greeting_source={selected_source}"
-                f"\n  business_name={business_name}"
-                f"\n  greeting_language={greeting_lang}"
-                f"\n  greeting_cache_hit={cache_hit}"
-                f"\n  final_greeting_text='{final_greeting_text}'"
-            )
+                final_script_id = self.active_script_id or (str(script_id) if script_id else 'none')
+                final_script_title = getattr(self, 'active_script_title', None) or script_title or 'none'
+                final_greeting_text = greeting
+                tts_input_text = greeting
+                utt_id = "utt_greeting"
 
-            # Verification: Ensure final_greeting_text and TTS_input_text match exactly
-            assert final_greeting_text == tts_input_text, "final_greeting_text and TTS_input_text must match exactly"
+                org_name = rag_service.get_organization_name(self.organization_id) or business_name or f"Organization {self.organization_id}"
 
-            self.current_lang = greeting_lang
+                # Mandatory structured logs per specification
+                logger.info(
+                    f"\n[ACTIVE_GREETING_CONTEXT]"
+                    f"\n  organization_id={self.organization_id}"
+                    f"\n  organization_name={org_name}"
+                    f"\n  active_script_id={final_script_id}"
+                    f"\n  active_script_title='{final_script_title}'"
+                    f"\n  script_version={script_version}"
+                )
 
-            logger.info(
-                f"\n[GREETING_TTS]"
-                f"\n  call_id={self.call_sid}"
-                f"\n  text='{tts_input_text}'"
-                f"\n  status=SYNTHESIZING"
-            )
+                logger.info(
+                    f"\n[DYNAMIC_GREETING_SELECTION]"
+                    f"\n  greeting_source={selected_source}"
+                    f"\n  business_name={business_name}"
+                    f"\n  greeting_language={greeting_lang}"
+                    f"\n  greeting_cache_hit={cache_hit}"
+                    f"\n  final_greeting_text='{final_greeting_text}'"
+                )
 
-            self.booking_session.greeting_sent = True
-            self.booking_session.conversation_started = True
-            self.session_history.append({"role": "model", "text": final_greeting_text})
-            if not (self.booking_session.history and self.booking_session.history[-1].get("text") == final_greeting_text):
-                self.booking_session.history.append({"role": "model", "text": final_greeting_text})
-            if call_direction == "INBOUND":
-                logger.info(f"[INBOUND AI STARTED] Playing AI greeting for call_sid={self.call_sid}: '{final_greeting_text[:60]}...'")
-            else:
-                logger.info(f"[OUTBOUND AI STARTED] Playing AI greeting for call_sid={self.call_sid}: '{final_greeting_text[:60]}...'")
+                logger.info(
+                    f"\n[INITIAL_GREETING_SELECTED]"
+                    f"\n  organization_id={self.organization_id}"
+                    f"\n  active_script_id={final_script_id}"
+                    f"\n  script_version={script_version}"
+                    f"\n  greeting_source={selected_source}"
+                    f"\n  greeting_text='{final_greeting_text}'"
+                )
+                time_period_str = rag_service._get_time_aware_greeting_prefix(organization_id=self.organization_id)
+                logger.info(
+                    f"\n[SHORT_GREETING_SELECTED]"
+                    f"\n  organization_id={self.organization_id}"
+                    f"\n  active_script_id={final_script_id}"
+                    f"\n  script_version={script_version}"
+                    f"\n  company_name_source={selected_source}"
+                    f"\n  business_name={business_name}"
+                    f"\n  time_period={time_period_str}"
+                    f"\n  final_greeting='{final_greeting_text}'"
+                )
 
-            await self._speak(
-                tts_input_text,
-                "greeting",
-                {
-                    "utt_id": utt_id,
-                    "turn_id": greeting_turn_id,
-                    "is_greeting": True,
-                    "source": selected_source,
-                    "call_direction": call_direction
-                }
-            )
+                assert final_greeting_text == tts_input_text, "final_greeting_text and TTS_input_text must match exactly"
 
-            logger.info(
-                f"\n[GREETING_TTS]"
-                f"\n  call_id={self.call_sid}"
-                f"\n  text='{final_greeting_text}'"
-                f"\n  status=SUCCESS"
-            )
-        except asyncio.CancelledError:
-            logger.info(f"[GREETING_INTERRUPTED] Opening greeting interrupted by customer turn call_id={self.call_sid}")
-        except Exception as exc:
-            logger.error(f"[GREETING ERROR] {exc}", exc_info=True)
-        finally:
-            if getattr(self, "_greeting_task", None) is self._safe_current_task():
-                self._greeting_task = None
-            if not self._is_turn_stale(greeting_turn_id):
-                self._ai_speaking = False
-                self._last_ai_speak_end_time = time.monotonic()
-                self._ai_speaking_until = 0.0
-                if not self.ended:
-                    await self._emit_status("listening")
+                self.current_lang = greeting_lang
+
+                logger.info(
+                    f"\n[GREETING_TTS]"
+                    f"\n  call_id={self.call_sid}"
+                    f"\n  text='{tts_input_text}'"
+                    f"\n  status=SYNTHESIZING"
+                )
+
+                self.session_history.append({"role": "model", "text": final_greeting_text})
+                if not (self.booking_session.history and self.booking_session.history[-1].get("text") == final_greeting_text):
+                    self.booking_session.history.append({"role": "model", "text": final_greeting_text})
+                if call_direction == "INBOUND":
+                    logger.info(f"[INBOUND AI STARTED] Playing AI greeting for call_sid={self.call_sid}: '{final_greeting_text[:60]}...'")
+                else:
+                    logger.info(f"[OUTBOUND AI STARTED] Playing AI greeting for call_sid={self.call_sid}: '{final_greeting_text[:60]}...'")
+
+                await self._speak(
+                    tts_input_text,
+                    "greeting",
+                    {
+                        "utt_id": utt_id,
+                        "turn_id": greeting_turn_id,
+                        "is_greeting": True,
+                        "source": selected_source,
+                        "call_direction": call_direction
+                    }
+                )
+
+                logger.info(
+                    f"\n[GREETING_TTS]"
+                    f"\n  call_id={self.call_sid}"
+                    f"\n  text='{final_greeting_text}'"
+                    f"\n  status=SUCCESS"
+                )
+            except asyncio.CancelledError:
+                logger.info(f"[GREETING_INTERRUPTED] Opening greeting interrupted by customer turn call_id={self.call_sid}")
+            except Exception as exc:
+                logger.error(f"[GREETING ERROR] {exc}", exc_info=True)
+            finally:
+                if getattr(self, "_greeting_task", None) is self._safe_current_task():
+                    self._greeting_task = None
+                if not self._is_turn_stale(greeting_turn_id):
+                    self._ai_speaking = False
+                    self._last_ai_speak_end_time = time.monotonic()
+                    self._ai_speaking_until = 0.0
+                    if not self.ended:
+                        await self._emit_status("listening")
 
     # ── WebSocket emitters ────────────────────────────────────────
 

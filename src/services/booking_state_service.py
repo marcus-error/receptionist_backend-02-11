@@ -10,6 +10,16 @@ import src.models
 logger = logging.getLogger(__name__)
 
 
+def _build_safe_closing(session, lang: str = "en") -> str:
+    """Returns DB-backed company closing without leaking filenames, script IDs, or placeholders."""
+    from src.services.rag_service import rag_service
+    return rag_service.build_closing_message(
+        organization_id=getattr(session, "organization_id", None),
+        business_name=getattr(session, "business_name", None),
+        lang=lang,
+    )
+
+
 class SessionWorkflowMode:
     APPOINTMENT_BOOKING = "APPOINTMENT_BOOKING"
     LEAD_COLLECTION = "LEAD_COLLECTION"
@@ -5618,10 +5628,10 @@ class BookingStateService:
             # Prevent duplicate bookings on multiple confirmations (Idempotency)
             if session.is_completed and session.appointment_id:
                 logger.info(f"[BOOKING_CONFIRMATION] Already confirmed #{session.appointment_id}. Returning idempotent response.")
-                b_name = session.business_name or "our team"
+                closing_clause = _build_safe_closing(session)
                 resp = (
                     f"Your appointment is already confirmed on {session.date} at {session.time}. "
-                    f"Your appointment ID is #{session.appointment_id}. Thank you for calling {b_name}."
+                    f"Your appointment ID is #{session.appointment_id}. {closing_clause}"
                 )
                 self._log_conversation_turn(session, text, resp, "booking_already_confirmed", state_before=state_before)
                 return _ret(resp)
@@ -6858,11 +6868,11 @@ class BookingStateService:
         # If booking execution is already in progress or already confirmed, prevent duplicate booking
         if session.state in (BookingState.BOOKING_PROCESSING, BookingState.BOOKING):
             if session.is_completed and session.appointment_id:
-                b_name = session.business_name or "our team"
+                closing_clause = _build_safe_closing(session)
                 if session.booking_type == "SALES_DEMO":
-                    resp = f"Your demo appointment is confirmed for {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. Thank you for calling {b_name}."
+                    resp = f"Your demo appointment is confirmed for {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. {closing_clause}"
                 else:
-                    resp = f"Your appointment is already confirmed on {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. Thank you for calling {b_name}."
+                    resp = f"Your appointment is already confirmed on {session.date} at {session.time}. Your appointment ID is #{session.appointment_id}. {closing_clause}"
                 self._log_conversation_turn(session, text, resp, "booking_already_confirmed", state_before=state_before)
                 return _ret(resp)
             if session.booking_data.get("_booking_in_progress"):
@@ -8805,16 +8815,16 @@ class BookingStateService:
                     session.state = BookingState.BOOKING_CONFIRMED
                     session.is_completed = True
                     session.confirmation_count = 1
-                    b_name = session.business_name or "our team"
+                    closing_clause = _build_safe_closing(session)
                     if session.booking_type == "SALES_DEMO":
                         resp_text = (
                             f"Your demo appointment is confirmed for {normalized_date_str} at {normalized_time_str}. "
-                            f"Your appointment ID is #{existing_for_customer.id}. Thank you for calling {b_name}."
+                            f"Your appointment ID is #{existing_for_customer.id}. {closing_clause}"
                         )
                     else:
                         resp_text = (
                             f"Your appointment is confirmed with {doctor_name} on {normalized_date_str} at {normalized_time_str}. "
-                            f"Your appointment ID is #{existing_for_customer.id}. Thank you for calling {b_name}."
+                            f"Your appointment ID is #{existing_for_customer.id}. {closing_clause}"
                         )
                     session.confirmation_message = resp_text
                     session.confirmed_appointment_id = existing_for_customer.id
@@ -8927,12 +8937,17 @@ class BookingStateService:
 
                         t_conf_start = time.time()
                         # Spoken confirmation without LLM dependency
-                        b_name = session.business_name or "our team"
+                        from src.services.rag_service import rag_service
+                        b_name = rag_service._clean_company_display_name(getattr(session, "business_name", None))
+                        if not b_name and getattr(session, "organization_id", None) is not None:
+                            b_name = rag_service._clean_company_display_name(rag_service.get_organization_name(session.organization_id))
+                        closing_clause = _build_safe_closing(session)
                         if lang in ("ta", "tanglish", "ta_mix"):
                             if session.booking_type == "SALES_DEMO":
+                                ta_thanks = f"{b_name}-க்கு call பண்ணதுக்கு நன்றி" if b_name else "Call பண்ணதுக்கு நன்றி"
                                 resp_text = (
                                     f"உங்க demo appointment {normalized_date_str} அன்று {normalized_time_str}-க்கு confirm ஆயிடுச்சு! "
-                                    f"Appointment ID #{verified_appt.id}. {b_name}-க்கு call பண்ணதுக்கு நன்றி {session.patient_name}!"
+                                    f"Appointment ID #{verified_appt.id}. {ta_thanks} {session.patient_name}!"
                                 )
                             else:
                                 resp_text = (
@@ -8941,9 +8956,10 @@ class BookingStateService:
                                 )
                         elif lang == "hi":
                             if session.booking_type == "SALES_DEMO":
+                                hi_thanks = f"{b_name} को कॉल करने के लिए धन्यवाद" if b_name else "कॉल करने के लिए धन्यवाद"
                                 resp_text = (
                                     f"आपका डेमो अपॉइंटमेंट {normalized_date_str} को {normalized_time_str} पर कन्फर्म हो गया है। "
-                                    f"अपॉइंटमेंट आईडी #{verified_appt.id} है। {b_name} को कॉल करने के लिए धन्यवाद, {session.patient_name}!"
+                                    f"अपॉइंटमेंट आईडी #{verified_appt.id} है। {hi_thanks}, {session.patient_name}!"
                                 )
                             else:
                                 resp_text = (
@@ -8953,12 +8969,12 @@ class BookingStateService:
                         elif session.booking_type == "SALES_DEMO":
                             resp_text = (
                                 f"Your demo appointment is confirmed for {normalized_date_str} at {normalized_time_str}. "
-                                f"Your appointment ID is #{verified_appt.id}. Thank you for calling {b_name}."
+                                f"Your appointment ID is #{verified_appt.id}. {closing_clause}"
                             )
                         else:
                             resp_text = (
                                 f"Your appointment is confirmed with {doctor_name} on {normalized_date_str} at {normalized_time_str}. "
-                                f"Your appointment ID is #{verified_appt.id}. Thank you for calling {b_name}."
+                                f"Your appointment ID is #{verified_appt.id}. {closing_clause}"
                             )
 
                         session.confirmation_count = 1

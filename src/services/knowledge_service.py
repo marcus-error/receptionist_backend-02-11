@@ -76,9 +76,15 @@ class KnowledgeService:
         agent_id: Optional[str] = None,
         exclude_doc_id: Optional[int] = None,
     ) -> None:
-        """Deactivate existing active documents strictly within the SAME scope, organization, and agent."""
+        """Deactivate conflicting active SCRIPT documents within the SAME scope, organization, type, and agent.
+        Never deactivates RAG knowledge base documents when uploading additional RAG documents."""
+        doc_type_upper = (document_type or "RAG").upper()
+        if doc_type_upper not in ("SCRIPT", "INBOUND_SCRIPT", "OUTBOUND_SCRIPT", "CAMPAIGN_SCRIPT"):
+            return
+
         query = self.db.query(KnowledgeDocument).filter(
             KnowledgeDocument.scope == scope,
+            KnowledgeDocument.document_type == document_type,
             KnowledgeDocument.ai_usage == "Active",
         )
         if organization_id is not None:
@@ -91,12 +97,15 @@ class KnowledgeService:
         if exclude_doc_id is not None:
             query = query.filter(KnowledgeDocument.id != exclude_doc_id)
 
+        org_id_str = str(organization_id) if organization_id is not None else "super_admin"
         conflicting_docs = query.all()
         for d in conflicting_docs:
             d.ai_usage = "Inactive"
             try:
                 from src.services.rag_service import rag_service
-                res = rag_service.collection.get(where={"document_id": str(d.id)})
+                res = rag_service.collection.get(
+                    where={"$and": [{"document_id": str(d.id)}, {"organization_id": org_id_str}]}
+                )
                 if res and res.get("ids"):
                     updated_metas = []
                     for m in res.get("metadatas", []):
@@ -541,16 +550,73 @@ class KnowledgeService:
                     logger.warning(f"[PDF EXTRACTION] Skipping unreadable page {idx} in '{source_label}': {page_err}")
             return "\n\n".join(extracted_pages)
 
-        try:
-            return _read_with_pypdf(pdf_bytes)
-        except Exception as pdf_err:
-            if b"%%EOF" not in pdf_bytes[-128:]:
-                logger.warning(f"[PDF EXTRACTION] Retrying '{source_label}' with appended %%EOF after error: {pdf_err}")
+        def _recover_truncated_pdf_text(raw_bytes: bytes) -> str:
+            """Fallback recovery for PDFs with truncated FlateDecode streams ('Stream has ended unexpectedly')."""
+            import re as _re
+            import zlib as _zlib
+            chunks = []
+            for m in _re.finditer(rb'stream\r?\n(.*?)(?:\r?\nendstream|$)', raw_bytes, _re.DOTALL):
+                sdata = m.group(1)
+                if not sdata:
+                    continue
+                decoded_stream = None
+                for wbits in (15, -15, 47):
+                    try:
+                        dec = _zlib.decompressobj(wbits)
+                        decoded_stream = dec.decompress(sdata) + dec.flush()
+                        if decoded_stream:
+                            break
+                    except Exception:
+                        try:
+                            dec = _zlib.decompressobj(wbits)
+                            partial = dec.decompress(sdata)
+                            if partial and len(partial) > 8:
+                                decoded_stream = partial
+                                break
+                        except Exception:
+                            pass
+                if decoded_stream is None:
+                    decoded_stream = sdata
                 try:
-                    return _read_with_pypdf(pdf_bytes + b"\n%%EOF\n")
+                    txt_stream = decoded_stream.decode("latin-1", errors="ignore")
+                except Exception:
+                    continue
+                # Extract PDF literal strings inside (...) before Tj / TJ operators
+                lit_parts = _re.findall(r'\(((?:\\.|[^\\)]){2,})\)', txt_stream)
+                if lit_parts:
+                    cleaned = " ".join(
+                        p.replace(r'\(', '(').replace(r'\)', ')').replace(r'\\', '\\').strip()
+                        for p in lit_parts
+                    )
+                    if self._is_mostly_printable_text(cleaned):
+                        chunks.append(cleaned)
+            return "\n".join(chunks).strip()
+
+        try:
+            text_out = _read_with_pypdf(pdf_bytes)
+            if text_out and text_out.strip():
+                return text_out
+        except Exception as pdf_err:
+            logger.warning(f"[PDF EXTRACTION] Primary pypdf pass failed for '{source_label}': {pdf_err}")
+            repaired_candidates = []
+            if b"%%EOF" not in pdf_bytes[-128:]:
+                repaired_candidates.append(pdf_bytes + b"\nendstream\nendobj\n%%EOF\n")
+                repaired_candidates.append(pdf_bytes + b"\n%%EOF\n")
+            for cand in repaired_candidates:
+                try:
+                    rep_out = _read_with_pypdf(cand)
+                    if rep_out and rep_out.strip():
+                        return rep_out
                 except Exception:
                     pass
+            recovered = _recover_truncated_pdf_text(pdf_bytes)
+            if recovered and len(recovered.strip()) >= 10:
+                logger.warning(f"[PDF EXTRACTION] Recovered {len(recovered)} chars via stream recovery for '{source_label}'.")
+                return recovered
             raise pdf_err
+
+        recovered = _recover_truncated_pdf_text(pdf_bytes)
+        return recovered
 
     def _extract_text(self, file_path: str, file_bytes: bytes, ext: str) -> str:
         """
@@ -655,18 +721,20 @@ class KnowledgeService:
 
         logger.info(f"[CHUNKS CREATED] Generated {len(structured_chunks)} semantic chunks for doc {doc.id}")
 
-        # Remove any previous vector chunks for this document across stores
+        org_id_str = str(doc.organization_id) if doc.organization_id is not None else "super_admin"
+        doc_where = {"$and": [{"document_id": str(doc.id)}, {"organization_id": org_id_str}]}
+
+        # Remove any previous vector chunks strictly for this tenant + document across stores
         try:
-            chroma_vector_store.delete(where={"document_id": str(doc.id)})
-            sqlite_vector_store.delete(where={"document_id": str(doc.id)})
+            chroma_vector_store.delete(where=doc_where)
+            sqlite_vector_store.delete(where=doc_where)
         except Exception as del_err:
             logger.debug(f"Previous chunk cleanup note for doc {doc.id}: {del_err}")
 
-        ids = [f"doc-{doc.id}-chunk-{i}" for i in range(len(structured_chunks))]
+        ids = [f"org-{org_id_str}-doc-{doc.id}-chunk-{i}" for i in range(len(structured_chunks))]
         documents = [item["text"] for item in structured_chunks]
 
         # Build isolation-aware metadata for every chunk
-        org_id_str = str(doc.organization_id) if doc.organization_id is not None else "super_admin"
         doc_scope = getattr(doc, "scope", None) or "organization"
         doc_type = getattr(doc, "document_type", None) or "RAG"
         doc_visibility = getattr(doc, "visibility", None) or "organization"
@@ -703,8 +771,8 @@ class KnowledgeService:
             metadatas=metadatas,
         )
 
-        indexed_count = chroma_vector_store.count(where={"document_id": str(doc.id)})
-        logger.info(f"[VECTOR INSERT SUCCESS] Successfully inserted and verified {indexed_count} vectors for doc {doc.id} in ChromaDB.")
+        indexed_count = chroma_vector_store.count(where=doc_where)
+        logger.info(f"[VECTOR INSERT SUCCESS] Successfully inserted and verified {indexed_count} vectors for doc {doc.id} (org={org_id_str}) in ChromaDB.")
 
         rag_service.clear_organization_cache(doc.organization_id)
 
@@ -728,11 +796,21 @@ class KnowledgeService:
         Full Document Ingestion Pipeline with strict multi-tenant isolation:
         Upload -> Save -> Extract Text -> Validate -> Chunk -> Generate Embeddings -> ChromaDB Insert -> Update DB Status
         """
-        logger.info(f"[DOCUMENT UPLOAD START] Filename: '{file.filename}'")
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        logger.info(f"[DOCUMENT UPLOAD START] Filename: '{file.filename}' org={organization_id}")
+        import uuid as _uuid
+        org_subdir = f"org_{organization_id}" if organization_id is not None else "super_admin"
+        org_upload_dir = os.path.join(UPLOAD_DIR, org_subdir)
+        os.makedirs(org_upload_dir, exist_ok=True)
 
         safe_name = os.path.basename(file.filename or "document.txt")
-        file_path = os.path.join(UPLOAD_DIR, safe_name)
+        unique_name = f"{_uuid.uuid4().hex[:12]}_{safe_name}"
+        file_path = os.path.join(org_upload_dir, unique_name)
+
+        try:
+            if hasattr(file.file, "seek"):
+                file.file.seek(0)
+        except Exception:
+            pass
         file_bytes = file.file.read()
 
         if not file_bytes:
@@ -755,7 +833,7 @@ class KnowledgeService:
             effective_scope = "superadmin_assistant"
             effective_visibility = "superadmin_assistant"
 
-        # Create the DB record first in PROCESSING status
+        # Create the new document record in PROCESSING status WITHOUT deactivating existing documents yet
         doc_data = {
             "organization_id": organization_id,  # None for super admin, int for org
             "title": safe_name,
@@ -772,14 +850,6 @@ class KnowledgeService:
             "assistant_id": assistant_id,
             "uploaded_by": uploaded_by,
         }
-
-        # Scope-aware deactivation: only deactivate docs within the SAME scope/org/type
-        self._deactivate_conflicting(
-            organization_id=organization_id,
-            scope=effective_scope,
-            document_type=effective_doc_type,
-            agent_id=agent_id,
-        )
 
         doc = self.repo.create(doc_data)
 
@@ -821,6 +891,15 @@ class KnowledgeService:
             self.db.commit()
             self.db.refresh(doc)
 
+            # Only after new document is successfully indexed, deactivate conflicting scripts (never RAG docs)
+            self._deactivate_conflicting(
+                organization_id=organization_id,
+                scope=effective_scope,
+                document_type=effective_doc_type,
+                agent_id=agent_id,
+                exclude_doc_id=doc.id,
+            )
+
             try:
                 from src.services.rag_service import rag_service
                 rag_service.clear_organization_cache(doc.organization_id)
@@ -832,16 +911,28 @@ class KnowledgeService:
 
         except Exception as exc:
             self.db.rollback()
+            # Clean up ONLY partial vectors for this failed doc ID; never touch other docs
+            try:
+                from src.services.chroma_vector_store import chroma_vector_store
+                from src.services.sqlite_vector_store import sqlite_vector_store
+                org_id_str = str(organization_id) if organization_id is not None else "super_admin"
+                partial_where = {"$and": [{"document_id": str(doc.id)}, {"organization_id": org_id_str}]}
+                chroma_vector_store.delete(where=partial_where)
+                sqlite_vector_store.delete(where=partial_where)
+            except Exception:
+                pass
             doc = self.get_doc(doc.id, organization_id=organization_id, super_admin_view=super_admin_mode)
             doc.status = KnowledgeDocStatus.FAILED
             doc.chunks = 0
             self.db.commit()
             self.db.refresh(doc)
 
-            logger.error(f"[DOCUMENT UPLOAD FAILED] Indexing failed for doc {doc.id}: {exc}")
+            detail_msg = exc.detail if isinstance(exc, HTTPException) else f"Document indexing failed: {exc}"
+            status_code = exc.status_code if isinstance(exc, HTTPException) else 500
+            logger.error(f"[DOCUMENT UPLOAD FAILED] Indexing failed for doc {doc.id}: {detail_msg}")
             raise HTTPException(
-                status_code=500,
-                detail=f"Document indexing failed: {exc}",
+                status_code=status_code,
+                detail=detail_msg,
             )
 
         return doc

@@ -2,14 +2,44 @@ from typing import List, Optional
 from fastapi import Depends, File, Form, UploadFile, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from src.config.database import get_db
+from src.config.database import get_central_db, get_db
 from src.services.knowledge_service import KnowledgeService
+from src.services.tenant_db_service import get_tenant_db_for_org, tenant_db_manager
 from src.validators.knowledge_validator import KnowledgeDocCreate, KnowledgeDocOut, KnowledgeDocUpdate
 from fastapi.responses import FileResponse
 
 
-from src.middleware.auth_middleware import get_current_user
+from src.middleware.auth_middleware import get_current_user, resolve_tenant_org_id
 from src.models.user import User
+
+
+def _get_knowledge_db(
+    target_org_id: Optional[int] = Query(None, alias="target_org_id"),
+    current_user: User = Depends(get_current_user),
+    central_db: Session = Depends(get_central_db),
+):
+    """Yields the isolated tenant DB for knowledge operations when provisioned."""
+    if _is_super_admin(current_user):
+        oid = target_org_id if target_org_id is not None else current_user.organization_id
+        if oid is not None and tenant_db_manager.has_tenant_database(int(oid), central_db=central_db):
+            tdb = get_tenant_db_for_org(int(oid), central_db=central_db)
+            try:
+                yield tdb
+            finally:
+                tdb.close()
+            return
+        yield central_db
+        return
+
+    oid = resolve_tenant_org_id(current_user, target_org_id)
+    if tenant_db_manager.has_tenant_database(oid, central_db=central_db):
+        tdb = get_tenant_db_for_org(oid, central_db=central_db)
+        try:
+            yield tdb
+        finally:
+            tdb.close()
+        return
+    yield central_db
 
 
 def _get_org_id(user: Optional[User]) -> Optional[int]:
@@ -33,7 +63,7 @@ def list_docs(
     document_type: Optional[str] = Query(None),
     target_org_id: Optional[int] = Query(None, alias="target_org_id"),
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> List[KnowledgeDocOut]:
     is_sa = _is_super_admin(current_user)
     if is_sa and target_org_id is not None:
@@ -73,7 +103,7 @@ def list_docs(
 
 def get_active_doc(
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> dict:
     org_id = _get_org_id(current_user)
     if org_id is None and not _is_super_admin(current_user):
@@ -104,7 +134,7 @@ def get_active_doc(
 def get_doc(
     doc_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> KnowledgeDocOut:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -114,7 +144,7 @@ def get_doc(
 def create_doc(
     payload: KnowledgeDocCreate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> KnowledgeDocOut:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -124,6 +154,11 @@ def create_doc(
         raise HTTPException(status_code=403, detail="Forbidden: cannot create documents for another organization.")
 
     uploaded_by = current_user.id if current_user else None
+    if current_user and tenant_db_manager.has_tenant_database(int(org_id)) if org_id is not None else False:
+        if current_user.organization_id == org_id:
+            tenant_db_manager.sync_user_to_tenant_db(current_user, db)
+        elif is_sa:
+            uploaded_by = None
     return KnowledgeService(db).create_doc(
         payload,
         organization_id=org_id,
@@ -140,7 +175,7 @@ def upload_doc(
     agent_id: Optional[str] = Form(None),
     assistant_id: Optional[str] = Form(None),
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    central_db: Session = Depends(get_central_db),
 ) -> KnowledgeDocOut:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -159,7 +194,28 @@ def upload_doc(
         effective_org_id = org_id
 
     uploaded_by = current_user.id if current_user else None
-    return KnowledgeService(db).upload_file(
+    if effective_org_id is not None and tenant_db_manager.has_tenant_database(int(effective_org_id), central_db=central_db):
+        tdb = get_tenant_db_for_org(int(effective_org_id), central_db=central_db)
+        try:
+            if current_user is not None:
+                if current_user.organization_id == int(effective_org_id):
+                    tenant_db_manager.sync_user_to_tenant_db(current_user, tdb)
+                elif is_sa:
+                    uploaded_by = None
+            return KnowledgeService(tdb).upload_file(
+                file,
+                organization_id=effective_org_id,
+                scope=scope,
+                document_type=document_type,
+                agent_id=agent_id,
+                assistant_id=assistant_id,
+                uploaded_by=uploaded_by,
+                super_admin_mode=is_sa,
+            )
+        finally:
+            tdb.close()
+
+    return KnowledgeService(central_db).upload_file(
         file,
         organization_id=effective_org_id,
         scope=scope,
@@ -174,7 +230,7 @@ def upload_doc(
 def search_docs(
     q: Optional[str] = "",
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> List[KnowledgeDocOut]:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -185,7 +241,7 @@ def update_doc(
     doc_id: int,
     payload: KnowledgeDocUpdate,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> KnowledgeDocOut:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -195,7 +251,7 @@ def update_doc(
 def delete_doc(
     doc_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> dict:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)
@@ -206,7 +262,7 @@ def delete_doc(
 def get_doc_file(
     doc_id: int,
     current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = Depends(_get_knowledge_db),
 ) -> FileResponse:
     is_sa = _is_super_admin(current_user)
     org_id = _get_org_id(current_user)

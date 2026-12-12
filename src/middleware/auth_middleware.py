@@ -67,7 +67,10 @@ def get_current_user(
         if user.organization_id:
             org = db.query(Organization).filter(Organization.id == user.organization_id).first()
             if not org:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization not found")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Organization no longer exists or session invalidated"
+                )
             if org.status == "suspended":
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Organization is suspended")
 

@@ -9,7 +9,7 @@ Enforces:
 
 import re
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -77,14 +77,23 @@ class GuardrailService:
         return {"is_safe": True, "refusal_needed": False}
 
     @staticmethod
-    def validate_and_sanitize_response(raw_response: str, call_direction: str = "INBOUND", org_name: str = "") -> str:
+    def validate_and_sanitize_response(
+        raw_response: str,
+        call_direction: str = "INBOUND",
+        org_name: str = "",
+        response_type: Optional[str] = None,
+    ) -> str:
         """
         Validates LLM response for internal label leakage and cleans output for voice TTS.
+        When response_type == 'INITIAL_GREETING', preserves valid customer-facing greetings
+        unchanged while still enforcing safety, internal label, and script-directive checks.
         """
         if not raw_response:
             return ""
 
+        is_initial_greeting = str(response_type or "").upper() == "INITIAL_GREETING"
         response_text = str(raw_response).strip()
+        original_greeting_text = response_text
 
         # Step 1: Check for explicit prompt injection refusal echoing
         if "ignore your instructions" in response_text.lower() or "knowledge base content" in response_text.lower():
@@ -113,6 +122,60 @@ class GuardrailService:
         response_text = re.sub(r'(?:Document|Chunk|Org|Tenant)\s*ID:\s*\w+', '', response_text, flags=re.IGNORECASE)
         response_text = re.sub(r'ACTIVE\s+ORGANIZATION\s+KNOWLEDGE\s+MEMORY:?', '', response_text, flags=re.IGNORECASE)
         response_text = re.sub(r'DEVELOPMENT\s*/\s*TEST\s+DATA\s+(?:ONLY)?', '', response_text, flags=re.IGNORECASE)
+
+        # Step 4b: Block internal script stage directives from ever reaching TTS
+        _directive_re = re.compile(
+            r'^(?:'
+            r'(?:welcome\s*,\s*)?disclose\s+ai\b|'
+            r'confirm\s+the\s+need\b|'
+            r'explain\s+the\s+best[\-\s]?fit\b|'
+            r'get\s+the\s+(?:caller\'?s\s+)?name\b|'
+            r'learn\s+industry\b|'
+            r'(?:stage|step|phase)\s*\d*\s*[:\-]|'
+            r'(?:goal|objective|instruction|rule|guideline)\s*[:\-]|'
+            r'(?:ask\s+for|collect|qualify|transition\s+to|handle\s+objection)\b'
+            r')',
+            re.IGNORECASE,
+        )
+        _low_resp = response_text.lower()
+        _has_directive = bool(_directive_re.search(response_text)) or ("disclose ai" in _low_resp and "get the name" in _low_resp) or ("learn industry" in _low_resp) or ("solution type" in _low_resp)
+        _has_unmatched_quote = (not is_initial_greeting) and (response_text.count('"') % 2 == 1)
+        _has_muri_leak = (not is_initial_greeting) and bool(re.search(r'\bmuri\b', _low_resp))
+        if _has_directive or _has_unmatched_quote or _has_muri_leak:
+            reason = (
+                "script_directive" if _has_directive
+                else ("unmatched_quote" if _has_unmatched_quote else "muri_leak")
+            )
+            logger.error(f"[GUARDRAIL_SCRIPT_INSTRUCTION_BLOCKED] Blocked internal script instruction ({reason}): {response_text!r}")
+            if is_initial_greeting:
+                logger.info(
+                    f"\n[INITIAL_GREETING_GUARDRAIL]"
+                    f"\n  response_type=INITIAL_GREETING"
+                    f"\n  validation_result=BLOCKED"
+                    f"\n  rejection_reason={reason}"
+                )
+                logger.info(
+                    f"\n[SHORT_GREETING_VALIDATION]"
+                    f"\n  validation_result=BLOCKED"
+                    f"\n  replaced=true"
+                )
+            org_label = f" at {org_name}" if org_name else ""
+            return f"I'm the AI receptionist{org_label}. How can I help you today?"
+
+        if is_initial_greeting:
+            cleaned_greeting = re.sub(r'\s+', ' ', response_text.replace('"', '')).strip()
+            logger.info(
+                f"\n[INITIAL_GREETING_GUARDRAIL]"
+                f"\n  response_type=INITIAL_GREETING"
+                f"\n  validation_result=PASSED"
+                f"\n  rejection_reason=none"
+            )
+            logger.info(
+                f"\n[SHORT_GREETING_VALIDATION]"
+                f"\n  validation_result=PASSED"
+                f"\n  replaced=false"
+            )
+            return cleaned_greeting or original_greeting_text
 
         # Step 4: Clean Markdown formatting, double dashes (--), asterisks, brackets, extra spaces and repeated sentences for voice TTS
         from src.utils.text_sanitizer import clean_markdown_for_voice, deduplicate_repeated_sentences

@@ -295,9 +295,7 @@ class DeepgramStreamingSession:
         if not include_keyterms:
             return base_url
         kw_list = [
-            "Aminoid:5", "Aminoid AI:5", "Sanjay:4",
             "tomorrow:4", "morning:3", "afternoon:3",
-            "HRMS:4", "Payroll:4",
         ] + list(self.keywords)
         if self.organization_id:
             try:

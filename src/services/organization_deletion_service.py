@@ -150,6 +150,7 @@ class OrganizationDeletionService:
             ("whatsapp_configs", text("DELETE FROM whatsapp_configs WHERE organization_id = :org_id")),
             ("email_configs", text("DELETE FROM email_configs WHERE organization_id = :org_id")),
             ("app_settings", text("DELETE FROM app_settings WHERE organization_id = :org_id")),
+            ("tenant_databases", text("DELETE FROM tenant_databases WHERE organization_id = :org_id")),
             ("organizations", text("DELETE FROM organizations WHERE id = :org_id")),
         ]
 
@@ -271,7 +272,7 @@ class OrganizationDeletionService:
             from src.services.chroma_vector_store import chroma_vector_store
             chroma_vector_store.delete(where={"organization_id": str(org_id)})
             for d_id in doc_ids:
-                chroma_vector_store.delete(where={"document_id": str(d_id)})
+                chroma_vector_store.delete(where={"$and": [{"document_id": str(d_id)}, {"organization_id": str(org_id)}]})
             logger.info(f"[ORG DELETION] ChromaDB vector cleanup completed for org={org_id}")
         except Exception as ex:
             logger.warning(f"[ORG DELETION] ChromaDB vector deletion warning: {ex}")
@@ -290,7 +291,10 @@ class OrganizationDeletionService:
                     cur = conn.cursor()
                     cur.execute("DELETE FROM rag_chunks WHERE organization_id = ? OR organization_id = ?", (str(org_id), org_id))
                     for d_id in doc_ids:
-                        cur.execute("DELETE FROM rag_chunks WHERE document_id = ? OR document_id = ?", (str(d_id), d_id))
+                        cur.execute(
+                            "DELETE FROM rag_chunks WHERE (document_id = ? OR document_id = ?) AND (organization_id = ? OR organization_id = ?)",
+                            (str(d_id), d_id, str(org_id), org_id)
+                        )
                     conn.commit()
                     conn.close()
                     logger.info(f"[ORG DELETION] Cleaned rag.sqlite vectors at {rag_path}")
@@ -328,13 +332,32 @@ class OrganizationDeletionService:
         except Exception as ex:
             logger.warning(f"[ORG DELETION] RAG cache clear warning: {ex}")
 
-        # 4. Cache Service Invalidation
+        # 4. Cache Service & Tenant DB Manager Invalidation
         try:
             from src.services.cache_service import cache_service
             cache_service.invalidate_organization(org_id)
             logger.info(f"[ORG DELETION] Cache service invalidated for org={org_id}")
         except Exception as ex:
             logger.warning(f"[ORG DELETION] cache_service invalidation warning: {ex}")
+
+        try:
+            from src.services.tenant_db_service import tenant_db_manager
+            tenant_db_manager.clear_cache(org_id)
+            logger.info(f"[ORG DELETION] Tenant DB engine cache cleared for org={org_id}")
+        except Exception as ex:
+            logger.warning(f"[ORG DELETION] tenant_db_manager cache clear warning: {ex}")
+
+        # 5. Notify any connected Socket.IO clients in the deleted org room
+        try:
+            import asyncio
+            from src.sockets.socket_manager import emit_to_tenant
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(emit_to_tenant(org_id, "organization_deleted", {"organization_id": org_id}))
+            except RuntimeError:
+                pass
+        except Exception as ex:
+            logger.debug(f"[ORG DELETION] Socket.IO notification note: {ex}")
 
 
 organization_deletion_service = OrganizationDeletionService()

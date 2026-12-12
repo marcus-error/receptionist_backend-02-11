@@ -110,13 +110,14 @@ def deduplicate_repeated_sentences(text: str) -> str:
                 break
 
     # 3. Sentence-level deduplication across the whole response with substring containment
-    sentence_matches = list(re.finditer(r'([^\.\?!]+[\.\?!]+(?:\s+|$)|[^\.\?!]+$)', clean_text))
+    # Split only on sentence-ending punctuation followed by whitespace or end-of-string
+    # so emails (e.g. sanjaykumar@gmail.com) and decimals are never split/truncated.
+    sentence_parts = [p.strip() for p in re.split(r'(?<=[.!?])\s+', clean_text) if p.strip()]
 
     seen_normalized = []
     deduped_sentences = []
 
-    for match in sentence_matches:
-        sent_raw = match.group(1).strip()
+    for sent_raw in sentence_parts:
         norm = re.sub(r'[^\w\s]', '', sent_raw.lower()).strip()
         norm = re.sub(r'\s+', ' ', norm)
 

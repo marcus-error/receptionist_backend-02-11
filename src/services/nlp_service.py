@@ -395,11 +395,26 @@ class NLPService:
         if is_staff_lookup:
             return NLPResult(intent=INTENT_STAFF_LOOKUP, confidence=0.98)
 
-        # 4d. Staff Availability Check (e.g. "is Sanjay available?", "is Dr. Harini available?", "can I talk to Dr. Harini?")
+        # 4d. Generic human/company/team speak requests vs named Staff Availability Check
+        _is_generic_human_or_company_req = any(w in txt for w in [
+            "local company", "a company", "your company", "from your company",
+            "a human", "human", "real person", "a person", "someone", "anyone",
+            "representative", "sales team", "support team", "your team", "manager"
+        ]) and not bool(re.search(r'\b(?:dr\.?|doctor)\s+[a-zA-Z]+', txt))
+        if _is_generic_human_or_company_req and any(p in txt for p in ["speak to", "speak with", "talk to", "talk with", "connect me"]):
+            if "local company" in txt:
+                return NLPResult(intent=INTENT_COMPANY_INFORMATION, confidence=0.95)
+            return NLPResult(intent=INTENT_GENERAL_QUESTION, confidence=0.94)
+
+        # Staff Availability Check (e.g. "is Sanjay available?", "is Dr. Harini available?", "can I talk to Dr. Harini?")
         is_staff_avail = (
-            any(phrase in txt for phrase in ["is available", "available today", "available tomorrow", "can i speak with", "can i talk to", "can i speak to", "is free", "free today", "free tomorrow"])
+            not _is_generic_human_or_company_req
             and not any(w in txt for w in ["book", "appointment", "reserve", "slot"])
-        ) or bool(re.search(r'\b(?:is\s+[a-zA-Z]+\s+available|can\s+i\s+(?:talk\s+to|speak\s+with|speak\s+to)\s+[a-zA-Z]+)\b', txt))
+            and (
+                any(phrase in txt for phrase in ["is available", "available today", "available tomorrow", "can i speak with", "can i talk to", "can i speak to", "is free", "free today", "free tomorrow"])
+                or bool(re.search(r'\b(?:is\s+(?:dr\.?\s+|doctor\s+)?[a-zA-Z]+(?:\s+[a-zA-Z]+)?\s+available|can\s+i\s+(?:talk\s+to|speak\s+with|speak\s+to)\s+(?:dr\.?\s+|doctor\s+)?[a-zA-Z]+)\b', txt))
+            )
+        )
         if is_staff_avail:
             return NLPResult(intent=INTENT_STAFF_AVAILABILITY, confidence=0.96)
 
@@ -617,10 +632,18 @@ class NLPService:
 
         # 11. Organization / Company / Hospital Information / Location / Business Hours
         if any(phrase in txt for phrase in [
+            "you're calling from", "youre calling from", "you are calling from",
+            "where are you calling from", "which company are you calling from",
+            "are you calling from", "who are you", "what's your company name",
+            "what is your organization name", "what is your company name", "which company is this",
+            "organization name", "company name",
+        ]):
+            return NLPResult(intent=INTENT_COMPANY_INFORMATION, confidence=0.98)
+
+        if any(phrase in txt for phrase in [
             "what is your hospital name", "which hospital is this", "where am i calling", "tell me the hospital name",
             "hospital name", "may i know your hospital name", "your hospital name", "hospital details",
-            "what is your organization name", "what is your company name", "which company is this",
-            "organization name", "company name", "clinic name", "apartment name", "hotel name"
+            "clinic name", "apartment name", "hotel name"
         ]) or any(w in txt for w in ["location", "address", "where is", "hospital info", "org info", "hours", "open", "close", "timing", "when are you open"]):
             return NLPResult(intent=INTENT_HOSPITAL_INFORMATION, confidence=0.98)
 

@@ -65,20 +65,56 @@ class AIService:
                 continue
             valid.append(m)
         if not valid:
-            valid = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
+            logger.warning("[LLM_PROVIDER_UNAVAILABLE] provider=gemini reason=all_models_in_cooldown")
+            logger.warning("[GEMINI_ALL_COOLDOWN] All Gemini models are in cooldown; skipping Gemini retry.")
+            return []
         return valid
+
+    @staticmethod
+    def _is_internal_script_instruction(sentence: str) -> bool:
+        """Returns True if a line/sentence is an internal stage directive rather than customer-facing knowledge."""
+        s = (sentence or "").strip()
+        if not s:
+            return True
+        low = s.lower()
+        directive_patterns = (
+            r'^(?:welcome\s*,\s*)?disclose\s+ai\b',
+            r'\bdisclose\s+ai\b',
+            r'\bconfirm\s+the\s+need\b',
+            r'\bexplain\s+the\s+best[\-\s]?fit\b',
+            r'\bget\s+the\s+(?:caller\'?s\s+)?name\b',
+            r'^(?:stage|step|phase|goal|objective|instruction|rule|guideline)\s*\d*\s*[:\-]',
+            r'^(?:ask\s+for|collect|qualify|verify\s+and\s+confirm|transition\s+to|handle\s+objection)\b',
+            r'^(?:do\s+not|never|always)\s+(?:mention|ask|invent|book|offer|say)\b',
+            r'\blearn\s+industry\b',
+            r'\bsolution\s+type\b',
+            r'\bmuri\b',
+            r'\binbound\s+muri\b',
+        )
+        if s.count('"') % 2 == 1:
+            return True
+        return any(re.search(pat, low) for pat in directive_patterns)
 
     def _mark_gemini_model_exhausted(self, model: str, error_msg: str):
         low = str(error_msg).lower()
         if "resource_exhausted" in low or "429" in low or "quota" in low:
+            cooldown_s = 1800.0
+            logger.warning(f"[LLM_PROVIDER_UNAVAILABLE] provider=gemini model={model} reason=429_quota_exhausted")
+            logger.warning(f"[LLM_PROVIDER_COOLDOWN] provider=gemini model={model} cooldown_s={int(cooldown_s)}")
             logger.warning(f"[GEMINI QUOTA] Model '{model}' exhausted quota. Placing in cooldown.")
-            self._exhausted_gemini_models[model] = time.monotonic() + 1800.0
+            self._exhausted_gemini_models[model] = time.monotonic() + cooldown_s
         elif "503" in low or "unavailable" in low or "high demand" in low:
+            cooldown_s = 60.0
+            logger.warning(f"[LLM_PROVIDER_UNAVAILABLE] provider=gemini model={model} reason=503_unavailable")
+            logger.warning(f"[LLM_PROVIDER_COOLDOWN] provider=gemini model={model} cooldown_s={int(cooldown_s)}")
             logger.warning(f"[GEMINI 503] Model '{model}' high demand. Placing in short cooldown.")
-            self._exhausted_gemini_models[model] = time.monotonic() + 60.0
+            self._exhausted_gemini_models[model] = time.monotonic() + cooldown_s
         elif "not_found" in low or "404" in low or "no longer available" in low:
+            cooldown_s = 86400.0
+            logger.warning(f"[LLM_PROVIDER_UNAVAILABLE] provider=gemini model={model} reason=404_invalid_model")
+            logger.warning(f"[LLM_PROVIDER_COOLDOWN] provider=gemini model={model} cooldown_s={int(cooldown_s)}")
             logger.warning(f"[GEMINI OBSOLETE] Model '{model}' not found (404). Placing in cooldown.")
-            self._exhausted_gemini_models[model] = time.monotonic() + 86400.0
+            self._exhausted_gemini_models[model] = time.monotonic() + cooldown_s
 
     def _build_gemini_config(self, target_model: str, system_prompt: str, max_tokens: int = 100):
         cfg_kwargs = dict(
@@ -262,10 +298,11 @@ class AIService:
         script_config_block = ""
         if script_instructions and str(script_instructions).strip():
             script_config_block = (
-                "\n=== ACTIVE SCRIPT CONFIGURATION (BEHAVIOUR & WORKFLOW GUIDE) ===\n"
-                "Follow this active business configuration dynamically (tone, greeting/closing, domain rules, and workflows). "
-                "Answer the customer's actual question naturally first—do not repeat a rigid script or force every turn into the same pitch:\n"
-                f"{str(script_instructions).strip()[:800]}\n"
+                "\n=== B. ACTIVE SCRIPT (AUTHORITATIVE CONVERSATION CONTROLLER) ===\n"
+                "The Active Script controls WHAT you do next (stages, sequence, qualification, objection handling, demo/booking, closing).\n"
+                "CRITICAL: UNDERSTAND and EXECUTE these instructions as your next conversational action. "
+                "NEVER read stage labels, goals, or instructions aloud word-for-word to the customer.\n"
+                f"{str(script_instructions).strip()[:3500]}\n"
                 "==================================================================\n"
             )
 
@@ -345,7 +382,7 @@ class AIService:
                     f"- Do NOT speak or respond in English or any other language.\n"
                     f"- Even if the customer speaks English words, transcribes in English script, or asks questions containing English product/brand names, you MUST continue responding in {lang_name}.\n"
                     f"- Do NOT switch to English unless the customer explicitly requests another language (e.g. 'speak in English').\n"
-                    f"- Preserve necessary product names, brand names (e.g. 'Aminoid AI', 'Galaxy Chat', 'ERP', 'Survey Platform'), proper nouns, doctor names, email addresses, and phone numbers in their original form without translating or corrupting them.\n"
+                    f"- Preserve necessary organization names, product/service names, proper nouns, doctor/staff names, email addresses, and phone numbers in their original form without translating or corrupting them.\n"
                     f"- Maintain a polite, natural, and concise receptionist dialogue in {lang_name} (1 to 2 short spoken sentences, 15 to 30 words max).\n"
                     f"===================================================================\n\n"
                 )
@@ -450,7 +487,7 @@ class AIService:
             "   - ABSOLUTE PROHIBITION ON ASKING FOR NAMES DURING PRODUCT INQUIRIES:\n"
             "     * NEVER ask 'By the way, may I know your name?', 'May I have your name?', 'Could you please tell me your name?', or request any personal/contact details while the caller is asking about products, services, features, pricing, or general information.\n"
             "     * Do NOT interrupt product discussions with lead collection.\n"
-            "     * When answering questions about products or services (e.g. Galaxy Chat, AI Voice Agent, CRM, ERP, Custom Software), focus 100% on the product and conclude with a relevant product follow-up (e.g. 'Would you like to hear about its features or pricing?').\n"
+            "     * When answering questions about products or services from the active knowledge base, focus 100% on the product and conclude with a relevant product follow-up (e.g. 'Would you like to hear about its features or pricing?').\n"
             "   - ONLY collect customer name, email, or phone number if:\n"
             "     1. The caller EXPLICITLY asks to book a demo, schedule an appointment, request a callback, or asks our team to contact them (e.g. 'Arrange a call with your team', 'I want a demo', 'Contact me', 'Schedule a meeting').\n"
             "     2. The caller voluntarily introduces themselves first (e.g. 'My name is John').\n"
@@ -463,7 +500,7 @@ class AIService:
             "   - SEPARATE APPOINTMENT BOOKING: Only activate appointment booking when the customer explicitly says they want to book/schedule an appointment, meeting, or demo with a date and time (e.g., 'Book a meeting tomorrow', 'Schedule a demo at 3 PM', 'I want to schedule an appointment').\n\n"
             "14. PRODUCT ENQUIRIES & ELLIPTICAL QUESTIONS CONTEXT RESOLUTION:\n"
             "   - When the caller asks follow-up or elliptical questions (e.g. 'Tell me more', 'Continue my last conversation', 'Continue', 'Explain about that solution', 'What are the advantages?', 'How much does it cost?', 'Can you explain more?', 'What are the features?', 'How does it work?'):\n"
-            "     * You MUST ALWAYS resolve these questions to the specific product or service previously discussed in the conversation (such as Galaxy Chat, AI Voice Agent, CRM, ERP, Custom Software).\n"
+            "     * You MUST ALWAYS resolve these questions to the specific product or service previously discussed in the conversation from the active knowledge base.\n"
             "     * NEVER ask 'Advantages of what?' or act unaware of the product under discussion.\n"
             "     * Provide a clear, natural explanation of the features and benefits from the active knowledge base.\n"
             "     * Continue directly from where the conversation left off without restarting or asking the caller to repeat the topic.\n"
@@ -582,21 +619,25 @@ class AIService:
             "hi", "hello", "hey", "yeah hi", "yes hi", "hi there", "hello there",
             "yeah hello", "ok hi", "okay hi", "i said hi", "said hi",
             "say hello", "say hi",
-            "good morning", "good afternoon", "good evening",
+            "good morning", "good afternoon", "good evening", "good night",
             "hi how are you", "hello how are you", "hey how are you", "how are you",
         }
+        already_greeted_early = is_ongoing or bool(
+            (booking_session and getattr(booking_session, "greeting_sent", False))
+            or (isinstance(booking_session, dict) and booking_session.get("greeting_sent"))
+            or any(h.get("role") in ("model", "assistant") for h in (session_history or []))
+        )
         if curr_lang == "en" and bs_state in ("", "IDLE", "NONE", "BOOKINGSTATE.IDLE") and txt_clean in {"say hello", "say hi"}:
-            return "Hello! How can I help you today?"
+            return "Hello! How may I assist you?"
         if curr_lang == "en" and bs_state in ("", "IDLE", "NONE", "BOOKINGSTATE.IDLE") and not has_topic and txt_clean in _greeting_phrases:
-            if "said hi" in txt_clean:
-                return f"Hi! I hear you—thanks for calling {org_name}. How can I help you today?"
-            if "how are you" in txt_clean:
-                return f"Hi! I'm doing great, thanks for calling {org_name}. How can I help you today?"
-            if is_ongoing and session_history:
-                return f"Hi! Thanks for calling {org_name}. How can I help you today?"
-            if welcome_greeting and org_name.lower() in welcome_greeting.lower():
-                return welcome_greeting
-            return f"Hi! Thanks for calling {org_name}. How can I help you today?"
+            if not already_greeted_early:
+                if welcome_greeting:
+                    return welcome_greeting
+                return rag_service.build_time_based_greeting(
+                    organization_id=organization_id,
+                    business_name=org_name,
+                    scope=call_direction,
+                )
 
         if curr_lang != "en":
             already_greeted = is_ongoing or bool(
@@ -846,14 +887,45 @@ class AIService:
         origin_match = any(phrase in txt_clean for phrase in [
             "youre calling from", "you are calling from", "calling from",
             "where are you calling from", "where are you calling", "where you calling",
+            "are you calling from", "from which company", "where are you from",
             "who is calling", "whos calling", "who is this calling",
             "youve reached where", "you reached where", "you have reached where", "where have i reached", "where did i call",
             "which hospital is this", "which clinic is this", "which organization is this", "which business is this", "which company is this",
-            "who is this", "who am i speaking with", "who am i talking to"
+            "which company", "which organization", "whats your company", "what is your company", "company name",
+            "who are you", "who is this", "who am i speaking with", "who am i talking to"
         ])
         help_inquiry_match = any(phrase in txt_clean for phrase in [
             "can i help you", "can you help me", "can you help", "how can you help", "could you help me", "i need help"
         ])
+
+        # Incomplete / dangling utterance handling (must run BEFORE business-inquiry RAG bypass)
+        _words_clean_early = txt_clean.split()
+        _dangling_endings_early = {
+            "the", "a", "an", "to", "for", "of", "in", "on", "at", "with", "from",
+            "about", "my", "your", "our", "and", "or", "if", "that", "which",
+        }
+        _is_complete_question = txt.strip().endswith("?")
+        _is_incomplete_early = (
+            not origin_match
+            and not help_inquiry_match
+            and not _is_complete_question
+            and (
+                (
+                    (
+                        txt_clean in ("this", "these", "it", "so", "well", "um", "uh")
+                        or txt.strip().endswith("...")
+                        or txt.strip().endswith("..")
+                    ) and len(_words_clean_early) <= 3
+                ) or (
+                    len(_words_clean_early) >= 2
+                    and _words_clean_early[-1] in _dangling_endings_early
+                    and "@" not in txt
+                )
+            )
+        )
+        if _is_incomplete_early:
+            logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'incomplete_utterance'} bypassed=true reason=incomplete_utterance")
+            return "I'm listening — what product or service would you like to know about?"
 
         # Genuine business questions ALWAYS bypass fast-path to RAG/LLM, even if audio check words exist!
         if has_business_inquiry and not origin_match and not help_inquiry_match:
@@ -867,7 +939,7 @@ class AIService:
         )
 
         greetings = {
-            "hi", "hello", "hey", "good morning", "good afternoon", "good evening",
+            "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "good night",
             "greetings", "hello there", "hi there", "hey there", "vanakkam", "namaste"
         }
 
@@ -877,7 +949,12 @@ class AIService:
             "can", "could", "service", "services", "book", "booking", "appointment",
             "doctor", "doctors", "department", "hospital", "clinic", "timing", "hours"
         }
-        is_pure_greeting = (txt_clean in greetings or intent in ("greeting", "GREETING", "initial_greeting", "INITIAL_GREETING")) and not any(w in txt_clean.split() for w in question_or_entity_words)
+        is_greeting_phrase = (
+            txt_clean in greetings
+            or bool(re.match(r'^(?:very\s+)?good\s+(?:morning|afternoon|evening|night)(?:\s+(?:sir|madam|maam|there))?$', txt_clean))
+            or intent in ("greeting", "GREETING", "initial_greeting", "INITIAL_GREETING")
+        )
+        is_pure_greeting = is_greeting_phrase and not any(w in txt_clean.split() for w in question_or_entity_words)
 
         curr_topic = None
         call_id = None
@@ -941,17 +1018,36 @@ class AIService:
                     curr_topic = None
                     break
 
-        # Test 7: Silence / incomplete utterance handling without topic switching
+        # Incomplete / dangling utterance handling (must run BEFORE product RAG)
+        _words_clean = txt_clean.split()
+        _dangling_endings = {
+            "the", "a", "an", "to", "for", "of", "in", "on", "at", "with", "from",
+            "about", "my", "your", "our", "and", "or", "if", "that", "which",
+        }
         is_incomplete_utterance = (
-            txt_clean in ("this", "these", "it", "so", "well", "um", "uh")
-            or txt.strip().endswith("...")
-            or txt.strip().endswith("..")
-        ) and len(txt_clean.split()) <= 3
+            not origin_match
+            and not help_inquiry_match
+            and not _is_complete_question
+            and (
+                (
+                    (
+                        txt_clean in ("this", "these", "it", "so", "well", "um", "uh")
+                        or txt.strip().endswith("...")
+                        or txt.strip().endswith("..")
+                    ) and len(_words_clean) <= 3
+                ) or (
+                    len(_words_clean) >= 2
+                    and _words_clean[-1] in _dangling_endings
+                    and not is_pure_greeting
+                    and "@" not in txt
+                )
+            )
+        )
         if is_incomplete_utterance:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'incomplete_utterance'} bypassed=true reason=incomplete_utterance")
             if curr_topic:
-                return f"I'm listening. Could you please complete your thought about {curr_topic}?"
-            return "I'm listening. Could you please complete your thought?"
+                return f"I'm listening! Did you want to know more about {curr_topic}, or something else?"
+            return "I'm listening — what product or service would you like to know about?"
 
         has_active_context = bool(curr_topic) or bool(
             (booking_session and hasattr(booking_session, "is_active") and booking_session.is_active())
@@ -979,14 +1075,14 @@ class AIService:
         if is_greeting_echo_with_thanks:
             logger.info(f"[FAST_PATH_CONTEXT] intent=greeting_echo_welcome bypassed=true reason=opening_greeting_guard")
             if curr_lang == "ta":
-                return f"வணக்கம்! {org_name}-க்கு வரவேற்கிறோம். நான் உங்களுக்கு எப்படி help பண்ணலாம்?"
-            if "good morning" in txt_clean:
-                return f"Good morning! Welcome to {org_name}. How can I help you today?"
-            if "good afternoon" in txt_clean:
-                return f"Good afternoon! Welcome to {org_name}. How can I help you today?"
-            if "good evening" in txt_clean:
-                return f"Good evening! Welcome to {org_name}. How can I help you today?"
-            return f"Welcome to {org_name}! How can I help you today?"
+                return "வணக்கம்! சொல்லுங்க, எந்த விவரம் வேணும்?" if already_greeted else f"வணக்கம்! {org_name}-க்கு வரவேற்கிறோம். நான் உங்களுக்கு எப்படி help பண்ணலாம்?"
+            if already_greeted:
+                return "You're welcome! How may I assist you?"
+            return welcome_greeting or rag_service.build_time_based_greeting(
+                organization_id=organization_id,
+                business_name=org_name,
+                scope=call_direction,
+            )
 
         # ── Case 1: Initial Opening Greeting (call start, not already greeted) ──
         if is_pure_greeting and not already_greeted:
@@ -1087,26 +1183,14 @@ class AIService:
                 else:
                     return "I'm still here with you. Would you like to proceed with your booking details?"
 
-            # 2. Product Enquiry / Topic Context
+            # 2. Product Enquiry / Topic Context (strictly dynamic, no hardcoded company/product names)
             if curr_topic:
                 top_lower = str(curr_topic).lower()
-                if "voice" in top_lower or "call center" in top_lower:
-                    if repeat_count == 1:
-                        return "Yes, I'm right here! We were discussing the AI voice agent. Would you like to know about features or pricing?"
-                    else:
-                        return "I'm still here with you. Would you like me to share more details about the AI voice agent, or arrange a demo?"
-                elif "galaxy" in top_lower or "chat" in top_lower:
-                    if repeat_count == 1:
-                        return "Yes, I can hear you clearly! We were talking about Galaxy Chat. What would you like to know?"
-                    else:
-                        return "I'm still right here with you. Would you like to explore Galaxy Chat features or pricing?"
-                elif "demo" in top_lower:
+                if "demo" in top_lower:
                     return "I'm still here with you. Would you like to proceed with booking your demo?"
-                else:
-                    if repeat_count == 1:
-                        return f"Yes, I'm right here! We were discussing {curr_topic}. What would you like to know?"
-                    else:
-                        return f"I'm still here with you. Would you like to continue discussing {curr_topic}?"
+                if repeat_count == 1:
+                    return f"Yes, I'm right here! We were discussing {curr_topic}. What would you like to know?"
+                return f"I'm still here with you. Would you like to continue discussing {curr_topic}?"
 
             # Clean standalone reassurance preserving active product/conversation continuity
             if ctx_obj and (ctx_obj.conversation_goal == "PRODUCT_INQUIRY" or (ctx_obj.entities or {}).get("products")):
@@ -1125,10 +1209,15 @@ class AIService:
 
         if origin_match:
             logger.info(f"[FAST_PATH_CONTEXT] intent={intent or 'origin_inquiry'} bypassed=true reason=company_location_answer")
+            resolved_identity = (
+                rag_service._clean_company_display_name(org_name)
+                or rag_service.get_business_name(organization_id, document_id=active_doc_id, scope=effective_direction)
+                or "our team"
+            )
             loc_suffix = f" in {org_loc}" if org_loc else ""
             if effective_direction == "OUTBOUND":
-                return f"I'm calling from {org_name}{loc_suffix}. How can I help you?"
-            return f"You've reached {org_name}{loc_suffix}. How can I help you?"
+                return f"I'm calling from {resolved_identity}{loc_suffix}. How may I assist you?"
+            return f"You've reached {resolved_identity}{loc_suffix}. How may I assist you?"
 
         if help_inquiry_match:
             target_org = org_name or rag_service.get_organization_name(organization_id)
@@ -1246,6 +1335,121 @@ class AIService:
         lines.append(f"Missing Information: {missing}")
         return "\n".join(lines) + "\n\n"
 
+    def _sanitize_rag_facts(self, raw_context: str) -> str:
+        """Removes internal script stage directives from retrieved RAG context so RAG provides factual knowledge only."""
+        if not raw_context:
+            return ""
+        kept_lines = []
+        for ln in str(raw_context).splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            if self._is_internal_script_instruction(s):
+                continue
+            kept_lines.append(s)
+        return "\n".join(kept_lines).strip()
+
+    def _format_structured_prompt_sections(
+        self,
+        *,
+        text: str,
+        clean_context: str,
+        conversation_state: Optional[Dict[str, Any]],
+        intent: str,
+        formatted_history: str,
+        anti_repeat_note: str,
+        product_grounding_note: str,
+    ) -> str:
+        """Assembles Sections C-G of the structured prompt (Script Stage, RAG Knowledge, History, Query, Requirements)."""
+        st = conversation_state if isinstance(conversation_state, dict) else {}
+        script_id = st.get("active_script_id") or st.get("active_doc_id") or "none"
+        script_ver = st.get("script_version") or "1"
+        current_stage = st.get("current_stage") or st.get("state") or "CONVERSATION"
+        completed_stages = st.get("completed_stages") or []
+        pending_questions = st.get("pending_questions") or []
+        active_topic = st.get("active_topic") or st.get("current_topic") or "none"
+
+        stage_block = (
+            "=== C. CURRENT SCRIPT STAGE & STATE ===\n"
+            f"active_script_id={script_id} | script_version={script_ver}\n"
+            f"current_stage={current_stage} | active_topic={active_topic}\n"
+            f"completed_stages={completed_stages} | pending_questions={pending_questions}\n"
+            f"{self._format_conv_state_block(conversation_state, intent)}\n"
+        )
+        facts_only = self._sanitize_rag_facts(clean_context)
+        knowledge_block = (
+            f"=== D. RETRIEVED RAG KNOWLEDGE (FACTS ONLY) ===\n{facts_only}\n"
+            if facts_only else
+            "=== D. RETRIEVED RAG KNOWLEDGE (FACTS ONLY) ===\nNo specific factual knowledge retrieved for this turn.\n"
+        )
+        history_block = f"=== E. CONVERSATION HISTORY ===\n{formatted_history or 'No previous turns.'}\n\n"
+        query_block = f"=== F. CUSTOMER'S LATEST MESSAGE ===\n{text}\n\n"
+        req_block = (
+            "=== G. RESPONSE REQUIREMENTS ===\n"
+            "- Follow the Active Script stage (Section B/C) using ONLY factual details from Section D.\n"
+            "- Compose natural spoken language (1-2 concise sentences). NEVER read script instructions or raw RAG chunks aloud.\n"
+            f"{anti_repeat_note}{product_grounding_note}"
+        )
+        return f"{stage_block}\n{knowledge_block}\n{history_block}{query_block}{req_block}"
+
+    def _validate_and_log_prompt_context(
+        self,
+        organization_id: Optional[int],
+        conversation_state: Optional[Dict[str, Any]],
+        active_doc_id: Optional[str],
+        org_name: str,
+        intent: str,
+        clean_context: str,
+        prior_history: list,
+    ) -> list:
+        """
+        Validates tenant ownership of prompt state, RAG context, and conversation history
+        before invoking the LLM, emitting structured diagnostic logs without leaking secrets.
+        """
+        state_dict = conversation_state if isinstance(conversation_state, dict) else {}
+        state_org = state_dict.get("organization_id")
+        if organization_id is not None and state_org is not None and int(state_org) != int(organization_id):
+            logger.error(
+                f"[CROSS_TENANT_ACCESS_BLOCKED] component=llm_prompt expected_org={organization_id} "
+                f"state_org={state_org} doc_id={active_doc_id or 'none'}"
+            )
+            raise ValueError(f"Cross-tenant prompt state mismatch: expected org {organization_id}, got {state_org}")
+
+        script_id = state_dict.get("active_script_id") or active_doc_id or "none"
+        script_ver = state_dict.get("script_version") or "1"
+        filtered_history = []
+        blocked_hist = 0
+        for item in (prior_history or []):
+            h_org = item.get("organization_id") if isinstance(item, dict) else None
+            if organization_id is not None and h_org is not None and int(h_org) != int(organization_id):
+                blocked_hist += 1
+                continue
+            filtered_history.append(item)
+
+        if blocked_hist > 0:
+            logger.warning(
+                f"[CROSS_TENANT_ACCESS_BLOCKED] component=conversation_history expected_org={organization_id} "
+                f"blocked_turns={blocked_hist}"
+            )
+
+        logger.info(
+            f"[CONVERSATION_HISTORY_TENANT_VALIDATION] organization_id={organization_id} "
+            f"kept_turns={len(filtered_history)} blocked_turns={blocked_hist}"
+        )
+        logger.info(
+            f"[RAG_CONTEXT_INJECTED] organization_id={organization_id} active_kb_id={active_doc_id or 'none'} "
+            f"context_chars={len(clean_context or '')}"
+        )
+        logger.info(
+            f"[PROMPT_TENANT_VALIDATION] organization_id={organization_id} script_id={script_id} "
+            f"script_version={script_ver} active_kb_id={active_doc_id or 'none'} intent={intent}"
+        )
+        logger.info(
+            f"[LLM_RESPONSE_SOURCE] organization_id={organization_id} org_name='{org_name}' "
+            f"script_id={script_id} active_kb_id={active_doc_id or 'none'}"
+        )
+        return filtered_history
+
     def generate_response(
         self,
         text: str,
@@ -1257,7 +1461,8 @@ class AIService:
         organization_id: int = 1,
         conversation_state: Optional[Dict[str, Any]] = None,
         outbound_script: Optional[str] = None,
-        call_direction: str = "INBOUND"
+        call_direction: str = "INBOUND",
+        skip_llm: bool = False,
     ) -> str:
         """
         Generates a natural, RAG-grounded receptionist response.
@@ -1333,11 +1538,17 @@ class AIService:
         formatted_history = ""
         prior_history = []
         if session_history and len(session_history) > 0:
-            prior_history = (
-                session_history[:-1]
-                if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text)
-                else session_history
-            )
+            prior_history = session_history[:-1] if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text) else session_history
+        prior_history = self._validate_and_log_prompt_context(
+            organization_id=organization_id,
+            conversation_state=conversation_state,
+            active_doc_id=active_doc_id,
+            org_name=org_name,
+            intent=intent,
+            clean_context=clean_context,
+            prior_history=prior_history,
+        )
+        if prior_history:
             history_lines = []
             for h in prior_history[-6:]:  # Last 6 turns keeps prompt compact and fast
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
@@ -1383,13 +1594,14 @@ class AIService:
                 "based on their intent and the active business configuration, asking at most one relevant follow-up question.\n"
             )
 
-        user_content = (
-            f"{context_block}\n"
-            f"{conv_state_block}"
-            f"=== [RECENT CONVERSATION] ===\n{formatted_history or 'No previous turns.'}\n\n"
-            f"{anti_repeat_note}"
-            f"{product_grounding_note}"
-            f"=== [CURRENT USER QUERY] ===\n{text}"
+        user_content = self._format_structured_prompt_sections(
+            text=text,
+            clean_context=clean_context,
+            conversation_state=conversation_state,
+            intent=intent,
+            formatted_history=formatted_history,
+            anti_repeat_note=anti_repeat_note,
+            product_grounding_note=product_grounding_note,
         )
         if conversation_language and conversation_language in ("ta", "hi", "kn", "te"):
             from src.services.language_service import language_service
@@ -1402,9 +1614,13 @@ class AIService:
         raw_result = None
         provider = self._get_provider()
         gemini_model_name = getattr(settings, "GEMINI_MODEL", "gemini-3.6-flash")
+        llm_deadline = time.monotonic() + 6.5
+
+        if skip_llm:
+            provider = "none"
 
         # 1. Primary: Google Gemini / Mistral according to provider selection
-        if provider == "mistral" and self.mistral_client:
+        if not skip_llm and provider == "mistral" and self.mistral_client:
             try:
                 mistral_model = getattr(settings, "MISTRAL_MODEL", "open-mistral-7b") or "open-mistral-7b"
                 messages = [{"role": "system", "content": system_prompt}]
@@ -1428,7 +1644,7 @@ class AIService:
             except Exception as e:
                 logger.error(f"[MISTRAL ERROR] Fast Mistral generation failed: {e}")
 
-        if not raw_result and self.gemini_client:
+        if not skip_llm and not raw_result and self.gemini_client and time.monotonic() < llm_deadline:
             gemini_models = self._get_verified_gemini_models()
 
             contents = []
@@ -1440,6 +1656,9 @@ class AIService:
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_content)]))
 
             for target_model in gemini_models:
+                if time.monotonic() >= llm_deadline:
+                    logger.warning("[LLM_DEADLINE_EXCEEDED] provider=gemini stage=generate_response")
+                    break
                 try:
                     config = self._build_gemini_config(target_model, system_prompt, max_tokens=100)
                     response = self.gemini_client.models.generate_content(
@@ -1455,7 +1674,7 @@ class AIService:
                     logger.warning(f"[GEMINI WARNING] Generation failed with model '{target_model}': {e}")
 
         # 2. Secondary Fallback: Mistral AI (if primary Gemini was used & failed)
-        if not raw_result and self.mistral_client:
+        if not skip_llm and not raw_result and self.mistral_client and time.monotonic() < llm_deadline:
             try:
                 mistral_model = getattr(settings, "MISTRAL_MODEL", "open-mistral-7b") or "open-mistral-7b"
                 messages = [{"role": "system", "content": system_prompt}]
@@ -1501,6 +1720,17 @@ class AIService:
         if raw_result:
             clean_res = clean_markdown_for_voice(raw_result)
             return guardrail_service.validate_and_sanitize_response(clean_res)
+
+        # If skip_llm=True (all LLM providers unavailable/cooldown), never speak raw RAG chunks or script instructions.
+        if skip_llm:
+            logger.info("[LLM_UNAVAILABLE_SAFE_CLARIFICATION] Returning safe clarification instead of raw RAG chunks.")
+            if conversation_language == "ta":
+                safe_msg = f"மன்னிக்கவும், {org_name or 'எங்க'} விவரங்களை எடுப்பதில் சிறிய தாமதம் ஏற்பட்டுள்ளது. மீண்டும் ஒருமுறை கேட்க முடியுமா?"
+            elif conversation_language == "hi":
+                safe_msg = f"माफ़ कीजिए, {org_name or 'हमारी'} जानकारी लाने में थोड़ी देरी हो रही है। कृपया अपना सवाल दोबारा बताएं?"
+            else:
+                safe_msg = f"I'm having a brief delay pulling up those details for {org_name or 'you'}. Could you repeat that or tell me which service you're looking for?"
+            return guardrail_service.validate_and_sanitize_response(safe_msg, call_direction=call_direction, org_name=org_name or "")
 
         # 4. Smart Dynamic RAG Extraction & Synthesis Fallback
         if clean_context:
@@ -1713,8 +1943,10 @@ class AIService:
                 clean_s = re.sub(r'^(According to.*?:|Source:?|INTERNAL:?)\s*', '', s, flags=re.IGNORECASE).strip()
                 if not clean_s or any(lbl in clean_s.upper() for lbl in ["DEVELOPMENT", "TEST DATA", "KNOWLEDGE BASE"]):
                     continue
-                # Skip raw question headers
+                # Skip raw question headers and internal script stage directives
                 if re.match(r'^(?:Q|Question):', clean_s, re.IGNORECASE):
+                    continue
+                if self._is_internal_script_instruction(clean_s):
                     continue
 
                 s_words = set(re.findall(r'\b[a-zA-Z0-9]{3,}\b', clean_s.lower()))
@@ -1757,7 +1989,9 @@ class AIService:
                         continue
                     if _s.lower() in _meta_skip or _s.startswith("[") or "{" in _s:
                         continue
-                    if any(k in _s.lower() for k in ("aminoid", "help with", "offer", "solution", "voice agent", "chatbot", "automation", "software", "business application", "website")):
+                    if self._is_internal_script_instruction(_s):
+                        continue
+                    if any(k in _s.lower() for k in ("help with", "offer", "solution", "service", "department", "doctor", "product", "software", "platform", "hospital", "clinic")):
                         _comp_sents.append(clean_markdown_for_voice(_s))
                         if len(_comp_sents) >= 2:
                             break
@@ -1893,6 +2127,16 @@ class AIService:
         if session_history and len(session_history) > 0:
             # Exclude current user query from prior history if it was already appended
             prior_history = session_history[:-1] if (session_history[-1].get("role") in ("user", "human") and session_history[-1].get("text") == text) else session_history
+        prior_history = self._validate_and_log_prompt_context(
+            organization_id=organization_id,
+            conversation_state=conversation_state,
+            active_doc_id=active_doc_id,
+            org_name=org_name,
+            intent=intent,
+            clean_context=clean_context,
+            prior_history=prior_history,
+        )
+        if prior_history:
             history_lines = []
             for h in prior_history[-6:]:
                 role_label = "Caller" if h.get("role") in ("user", "human") else "Receptionist"
@@ -1938,13 +2182,14 @@ class AIService:
                 "based on their intent and the active business configuration, asking at most one relevant follow-up question.\n"
             )
 
-        user_content = (
-            f"{context_block}\n"
-            f"{conv_state_block}"
-            f"=== [RECENT CONVERSATION] ===\n{formatted_history or 'No previous turns.'}\n\n"
-            f"{anti_repeat_note}"
-            f"{product_grounding_note}"
-            f"=== [CURRENT USER QUERY] ===\n{text}"
+        user_content = self._format_structured_prompt_sections(
+            text=text,
+            clean_context=clean_context,
+            conversation_state=conversation_state,
+            intent=intent,
+            formatted_history=formatted_history,
+            anti_repeat_note=anti_repeat_note,
+            product_grounding_note=product_grounding_note,
         )
         if conversation_language and conversation_language in ("ta", "hi", "kn", "te"):
             from src.services.language_service import language_service
@@ -1984,13 +2229,14 @@ class AIService:
                             yielded_any_tokens = True
                             yield chunk.choices[0].delta.content
                     if token_count > 0:
+                        logger.info(f"[LLM_FAILOVER_COMPLETED] provider=xai model={xai_model} tokens={token_count}")
                         return
                 except Exception as e:
                     if token_count > 0 or yielded_any_tokens:
                         return
                     logger.warning(f"[XAI STREAM WARNING] xAI stream failed: {e}")
 
-            # 2. Gemini Streaming with Multi-Model Failover
+            # 2. Gemini Streaming with Multi-Model Failover (skips exhausted models in cooldown)
             if not yielded_any_tokens and self.gemini_client and (provider in ("gemini",) or not self.mistral_client):
                 gemini_models = self._get_verified_gemini_models()
 
@@ -2003,7 +2249,10 @@ class AIService:
                 contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_content)]))
 
                 for target_model in gemini_models:
-                    if yielded_any_tokens or time.monotonic() >= stream_deadline:
+                    if yielded_any_tokens:
+                        break
+                    if time.monotonic() >= stream_deadline:
+                        logger.warning(f"[LLM_DEADLINE_EXCEEDED] provider=gemini model={target_model} stage=stream")
                         break
                     token_count = 0
                     attempt_deadline = min(stream_deadline, time.monotonic() + 4.5)
@@ -2037,6 +2286,40 @@ class AIService:
                             return
                         self._mark_gemini_model_exhausted(target_model, str(e))
                         logger.warning(f"[GEMINI STREAM WARNING] Generation failed with model '{target_model}': {e}")
+                        if "503" in str(e).lower() and time.monotonic() + 1.5 < stream_deadline:
+                            time.sleep(0.15)
+
+            # 2b. xAI / Grok Failover when primary provider (e.g. Gemini 429) yielded no tokens
+            if not yielded_any_tokens and provider != "xai" and getattr(self, "xai_client", None) and time.monotonic() < stream_deadline:
+                xai_model = getattr(settings, "XAI_MODEL", "grok-beta") or "grok-beta"
+                logger.info(f"[LLM_FAILOVER_STARTED] target_provider=xai model={xai_model}")
+                messages = [{"role": "system", "content": system_prompt}]
+                if prior_history:
+                    for h in prior_history[-6:]:
+                        role = "assistant" if h.get("role") in ("model", "assistant") else "user"
+                        messages.append({"role": role, "content": h.get("text", "")})
+                messages.append({"role": "user", "content": user_content})
+                try:
+                    response_stream = self.xai_client.chat.completions.create(
+                        model=xai_model,
+                        messages=messages,
+                        temperature=0.2,
+                        max_tokens=65,
+                        stream=True
+                    )
+                    token_count = 0
+                    for chunk in response_stream:
+                        if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+                            token_count += 1
+                            yielded_any_tokens = True
+                            yield chunk.choices[0].delta.content
+                    if token_count > 0:
+                        logger.info(f"[LLM_FAILOVER_COMPLETED] provider=xai model={xai_model} tokens={token_count}")
+                        return
+                except Exception as e:
+                    if yielded_any_tokens:
+                        return
+                    logger.warning(f"[XAI FAILOVER WARNING] xAI stream failed: {e}")
 
             # 3. Mistral Streaming Fallback
             if not yielded_any_tokens and self.mistral_client:
@@ -2068,6 +2351,7 @@ class AIService:
                             )
                             yield tok_txt
                     if token_count > 0:
+                        logger.info(f"[LLM_FAILOVER_COMPLETED] provider=xai model={xai_model} tokens={token_count}")
                         return
                 except Exception as e:
                     if token_count > 0 or yielded_any_tokens:
@@ -2081,6 +2365,7 @@ class AIService:
                         conversation_language=conversation_language,
                         organization_id=organization_id,
                         conversation_state=conversation_state,
+                        skip_llm=True,
                     )
                     if rag_fb and rag_fb.strip():
                         logger.info("[LLM_RAG_FALLBACK] Using RAG-grounded synthesis after streaming providers yielded no tokens.")

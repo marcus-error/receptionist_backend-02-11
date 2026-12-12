@@ -660,7 +660,7 @@ class ConversationContextService:
         call_id: str,
         caller_text: str,
         repeat_count: int = 1,
-        organization_name: str = "Aminoid AI",
+        organization_name: str = "our team",
         language: str = "en",
         session_id: Optional[str] = None,
         organization_id: Optional[int] = None,
