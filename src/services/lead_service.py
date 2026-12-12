@@ -12,6 +12,17 @@ from src.models.appointment import Appointment, AppointmentStatus
 
 logger = logging.getLogger(__name__)
 
+
+def _to_utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    """Normalize naive/aware datetimes to canonical UTC ISO-8601 strings ending in 'Z'."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
 GENERIC_NAMES = {
     "unknown", "unknown caller", "sip caller", "customer mobile",
     "private number", "inbound caller", "anonymous", "anonymous caller",
@@ -288,7 +299,7 @@ class LeadService:
                 "event_type": a.event_type,
                 "title": a.title,
                 "description": a.description or "",
-                "created_at": a.created_at.isoformat() if a.created_at else None,
+                "created_at": _to_utc_iso(a.created_at),
                 "metadata": meta,
             })
 
@@ -302,13 +313,13 @@ class LeadService:
         # Product / service display logic: If not booked, display Discussed — Not booked
         is_booked = (lead.appointment_status in ("Booked", "Confirmed", "Completed") or lead.appointment_id is not None)
         if is_booked:
-            product_display = lead.service_booked or lead.product_service or "Booked"
+            product_display = lead.service_booked or lead.product_service or "Not provided"
         else:
             disc = lead.service_discussed or lead.product_service
             if disc and "discussed" not in disc.lower():
                 product_display = f"{disc} (Discussed — Not booked)"
             else:
-                product_display = disc or "Discussed — Not booked"
+                product_display = disc or "Not provided"
 
         # Recording URL: check call_log recording
         recording_url = None
@@ -319,13 +330,15 @@ class LeadService:
 
         call_info = None
         if call_log:
+            actual_start = call_log.answered_at or call_log.created_at
             call_info = {
                 "id": call_log.id,
                 "call_sid": call_log.call_sid,
                 "call_type": call_log.call_type.value if hasattr(call_log.call_type, "value") else str(call_log.call_type or "INBOUND"),
                 "status": call_log.status or "completed",
                 "duration": call_log.duration or "00:00",
-                "started_at": call_log.created_at.isoformat() if call_log.created_at else None,
+                "started_at": _to_utc_iso(actual_start),
+                "ended_at": _to_utc_iso(call_log.ended_at),
                 "intent": call_log.intent or "Inquiry",
                 "receptionist_state": call_log.receptionist_state or "Completed",
                 "recording_url": recording_url,
@@ -348,7 +361,7 @@ class LeadService:
                 "status": appointment.status.value if hasattr(appointment.status, "value") else str(appointment.status or "Pending"),
                 "notes": appointment.notes,
                 "calendar_event_id": getattr(appointment, "calendar_event_id", None) or getattr(lead, "calendar_event_id", None),
-                "created_at": appointment.created_at.isoformat() if appointment.created_at else None,
+                "created_at": _to_utc_iso(appointment.created_at),
             }
 
         return {
@@ -376,11 +389,11 @@ class LeadService:
             "appointment_status": lead.appointment_status or ("Booked" if appointment else "Not Booked"),
             "follow_up": {
                 "required": bool(lead.follow_up_required),
-                "date": lead.follow_up_date.isoformat() if lead.follow_up_date else None,
+                "date": _to_utc_iso(lead.follow_up_date),
             },
             "timeline": timeline,
-            "created_at": lead.created_at.isoformat() if lead.created_at else None,
-            "updated_at": lead.updated_at.isoformat() if lead.updated_at else None,
+            "created_at": _to_utc_iso(lead.created_at),
+            "updated_at": _to_utc_iso(lead.updated_at),
         }
 
     def update_lead(self, lead_id: int, organization_id: int, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -707,7 +720,7 @@ class LeadService:
 
             is_new = False
             now = datetime.now(timezone.utc)
-            call_dt = call.created_at or now
+            call_dt = call.answered_at or call.created_at or now
 
             # Determine genuine customer name if available
             verified_name = None
@@ -746,7 +759,7 @@ class LeadService:
                     call_log_id=call.id,
                     lead_status="Contacted" if call.duration and call.duration != "00:00" else "New",
                     appointment_status="Not Booked",
-                    product_service=service_discussed or (call.intent if call.intent != "Unknown" else "General Inquiry"),
+                    product_service=service_discussed or (call.intent if call.intent and call.intent not in ("Unknown", "unclear") else None),
                     service_discussed=service_discussed,
                     lead_source=f"{call_direction} Voice Call",
                     created_at=call_dt,
@@ -1018,7 +1031,8 @@ class LeadService:
 
                 call_direction = "Outbound" if (c.call_type == CallType.OUTBOUND or "Outbound" in str(c.caller_name)) else "Inbound"
                 c_name = c.caller_name if not is_generic_name(c.caller_name) else None
-                service_disc = c.intent if c.intent and c.intent != "Unknown" else "General Inquiry"
+                service_disc = c.intent if c.intent and c.intent not in ("Unknown", "unclear") else None
+                actual_call_dt = c.answered_at or c.created_at
 
                 if not lead:
                     lead = Lead(
@@ -1027,15 +1041,15 @@ class LeadService:
                         name=c_name,
                         email=None,
                         call_type=call_direction,
-                        call_time=c.created_at,
+                        call_time=actual_call_dt,
                         call_log_id=c.id,
                         lead_status="Contacted" if c.duration and c.duration != "00:00" else "New",
                         appointment_status="Not Booked",
                         product_service=service_disc,
                         service_discussed=service_disc,
                         lead_source=f"{call_direction} Voice Call",
-                        created_at=c.created_at,
-                        updated_at=c.created_at,
+                        created_at=actual_call_dt,
+                        updated_at=actual_call_dt,
                     )
                     self.db.add(lead)
                     self.db.flush()
@@ -1081,18 +1095,31 @@ class LeadService:
 
         is_booked = (lead.appointment_status in ("Booked", "Confirmed", "Completed") or lead.appointment_id is not None)
         if is_booked:
-            product_display = lead.service_booked or lead.product_service or "Booked"
+            product_display = lead.service_booked or lead.product_service or "Not provided"
         else:
             disc = lead.service_discussed or lead.product_service
             if disc and "discussed" not in disc.lower():
                 product_display = f"{disc} (Discussed — Not booked)"
             else:
-                product_display = disc or "Discussed — Not booked"
+                product_display = disc or "Not provided"
 
-        # Linked appointment date/time
+        # Prefer original linked call start timestamp when available
+        actual_call_dt = lead.call_time
+        if lead.call_log_id:
+            linked_call = self.db.query(CallLog).filter(
+                CallLog.id == lead.call_log_id,
+                CallLog.organization_id == lead.organization_id,
+            ).first()
+            if linked_call:
+                actual_call_dt = linked_call.answered_at or linked_call.created_at or actual_call_dt
+
+        # Linked appointment date/time (tenant-scoped)
         appointment_date_time = "Not booked"
         if lead.appointment_id:
-            appt = self.db.query(Appointment).filter(Appointment.id == lead.appointment_id).first()
+            appt = self.db.query(Appointment).filter(
+                Appointment.id == lead.appointment_id,
+                Appointment.organization_id == lead.organization_id,
+            ).first()
             if appt:
                 appointment_date_time = f"{appt.appointment_date} at {appt.appointment_time}"
 
@@ -1104,7 +1131,7 @@ class LeadService:
             "phone": lead.phone,
             "email": display_email,
             "call_type": lead.call_type or "Inbound",
-            "call_time": lead.call_time.isoformat() if lead.call_time else None,
+            "call_time": _to_utc_iso(actual_call_dt),
             "script": lead.script,
             "status": lead.status or "pending",
             "product_service": product_display,
@@ -1112,11 +1139,11 @@ class LeadService:
             "lead_status": lead.lead_status or "New",
             "appointment_status": lead.appointment_status or "Not Booked",
             "follow_up_required": bool(lead.follow_up_required),
-            "follow_up_date": lead.follow_up_date.isoformat() if lead.follow_up_date else None,
+            "follow_up_date": _to_utc_iso(lead.follow_up_date),
             "call_log_id": lead.call_log_id,
             "appointment_id": lead.appointment_id,
             "calendar_event_id": getattr(lead, "calendar_event_id", None),
-            "created_at": lead.created_at.isoformat() if lead.created_at else None,
+            "created_at": _to_utc_iso(lead.created_at),
         }
 
     @staticmethod
