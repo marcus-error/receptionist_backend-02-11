@@ -66,6 +66,8 @@ def get_active_call_for_org(
     sessions = get_all_active_calls()
     matching = None
     for s in sessions.values():
+        if getattr(s, "ended", False):
+            continue
         s_org = getattr(s, "organization_id", None)
         if current_user.role != "super_admin" or organization_id is not None:
             if s_org != org_id:
@@ -78,15 +80,17 @@ def get_active_call_for_org(
     if matching:
         answered_dt = getattr(matching, "answered_at", None)
         start_ms = int(answered_dt.timestamp() * 1000) if answered_dt else None
+        status_str = "on-hold" if getattr(matching, "is_on_hold", False) else ("in-progress" if answered_dt else "ringing")
         return {
             "id": getattr(matching, "db_call_id", None) or matching.call_sid,
             "db_call_id": getattr(matching, "db_call_id", None),
             "call_sid": matching.call_sid,
             "organization_id": getattr(matching, "organization_id", org_id),
+            "business_name": getattr(matching, "business_name", None),
             "caller_phone": matching.caller_phone,
             "caller_name": matching.caller_name,
             "call_type": getattr(matching.call_type, "value", "Inbound"),
-            "status": "on-hold" if getattr(matching, "is_on_hold", False) else "in-progress",
+            "status": status_str,
             "answered_at": answered_dt.isoformat() if answered_dt else None,
             "start_time": start_ms,
             "created_at": answered_dt.isoformat() if answered_dt else None,
@@ -99,39 +103,8 @@ def get_active_call_for_org(
             "rag_source": getattr(matching, "last_rag_source", None),
         }
 
-    # Fallback: check if DB has an active in-progress call for this org
-    active_db = (
-        db.query(CallLog)
-        .filter(
-            CallLog.organization_id == org_id,
-            CallLog.status.in_(["in-progress", "answered", "ringing", "on-hold"]),
-        )
-        .order_by(CallLog.id.desc())
-        .first()
-    )
-    if not active_db:
-        return None
-    ans = active_db.answered_at or active_db.created_at
-    return {
-        "id": active_db.id,
-        "db_call_id": active_db.id,
-        "call_sid": active_db.call_sid,
-        "organization_id": active_db.organization_id,
-        "caller_phone": active_db.caller_phone,
-        "caller_name": active_db.caller_name,
-        "call_type": active_db.call_type.value if hasattr(active_db.call_type, "value") else str(active_db.call_type),
-        "status": active_db.status,
-        "answered_at": ans.isoformat() if ans else None,
-        "start_time": int(ans.timestamp() * 1000) if ans else None,
-        "created_at": active_db.created_at.isoformat() if active_db.created_at else None,
-        "is_on_hold": active_db.status == "on-hold",
-        "is_muted": False,
-        "messages": active_db.messages,
-        "intent": active_db.intent,
-        "emotion": active_db.emotion,
-        "language": active_db.language,
-        "rag_source": active_db.rag_source,
-    }
+    # Never fall back to stale DB rows when no live SIP session exists
+    return None
 
 
 def save_call_note(
